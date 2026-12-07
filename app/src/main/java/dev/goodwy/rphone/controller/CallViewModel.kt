@@ -6,7 +6,9 @@ import android.telecom.TelecomManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.goodwy.rphone.R
+import dev.goodwy.rphone.controller.util.bluetooth.BluetoothCallAudioHelper
 import dev.goodwy.rphone.modal.data.CallerMetadata
+import dev.goodwy.rphone.modal.`interface`.CallAudioEndpoint
 import dev.goodwy.rphone.modal.`interface`.CallSession
 import dev.goodwy.rphone.modal.`interface`.ICallRepository
 import kotlinx.coroutines.delay
@@ -23,6 +25,7 @@ class CallViewModel(
     val currentCallSession: StateFlow<CallSession?> = callRepository.currentCallSession
     val allCalls: StateFlow<List<Call>> = callRepository.allCalls
     val audioState = callRepository.audioState
+    val audioEndpoints: StateFlow<List<CallAudioEndpoint>> = callRepository.audioEndpoints
     
     val callerMetadata: StateFlow<CallerMetadata?> = combine(
         callRepository.currentCallSession,
@@ -61,9 +64,19 @@ class CallViewModel(
     fun answerCall() = callRepository.answerCall()
     fun declineCall() = callRepository.declineCall()
     fun toggleMute() = callRepository.toggleMute()
-    fun cycleAudioRoute() = callRepository.cycleAudioRoute()
+    fun cycleAudioRoute() {
+        BluetoothCallAudioHelper.markUserSelectedRoute()
+        callRepository.cycleAudioRoute()
+    }
     fun mergeCalls() = callRepository.mergeCalls()
-    fun setAudioRoute(route: Int) = callRepository.setAudioRoute(route)
+    fun setAudioRoute(route: Int) {
+        BluetoothCallAudioHelper.markUserSelectedRoute()
+        callRepository.setAudioRoute(route)
+    }
+    fun selectAudioEndpoint(endpointId: String) {
+        BluetoothCallAudioHelper.markUserSelectedRoute()
+        callRepository.selectAudioEndpoint(endpointId)
+    }
     fun setPreferredCall(call: Call?) = callRepository.setPreferredCall(call)
     fun setIsActivityVisible(visible: Boolean) = callRepository.setIsActivityVisible(visible)
 }

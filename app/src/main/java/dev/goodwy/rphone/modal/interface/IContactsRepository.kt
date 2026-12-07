@@ -12,7 +12,7 @@ interface IContactsRepository {
     suspend fun getContactById(contactId: String): Contact?
     suspend fun getContactByNumber(number: String): Contact?
     suspend fun toggleFavorite(contactId: String, isFavorite: Boolean)
-    suspend fun saveContact(contact: Contact)
+    suspend fun saveContact(contact: Contact): Boolean
     suspend fun deleteContact(contactId: String)
     suspend fun deleteContacts(contactIds: List<String>)
     suspend fun moveContacts(contactIds: List<String>, accountName: String?, accountType: String?): Map<String, String>
@@ -26,7 +26,7 @@ interface IContactsRepository {
     suspend fun setDefaultPhoneNumber(contactId: String, phoneNumber: String, isPrimary: Boolean)
     suspend fun getRawContactsForContact(contactId: String): List<RawContactInfo>
     suspend fun getRawContactData(rawContactId: String): Contact?
-    suspend fun updateRawContact(rawContactId: String, contact: Contact)
+    suspend fun updateRawContact(rawContactId: String, contact: Contact): Boolean
     suspend fun dumpContact(contactId: String): String
 
     // Private Contacts

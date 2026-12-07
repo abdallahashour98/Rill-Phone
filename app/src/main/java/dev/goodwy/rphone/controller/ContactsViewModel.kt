@@ -322,8 +322,9 @@ class ContactsViewModel(
         }
     }
 
-    suspend fun saveContact(contact: Contact) {
-        contactsRepo.saveContact(contact)
+    suspend fun saveContact(contact: Contact): Boolean {
+        val saved = contactsRepo.saveContact(contact)
+        if (!saved) return false
 
         if (contact.isPrivate) {
             preferenceManager.setString(PreferenceManager.KEY_LAST_USED_ACCOUNT_NAME, contact.accountName ?: private_only)
@@ -333,7 +334,8 @@ class ContactsViewModel(
             preferenceManager.setString(PreferenceManager.KEY_LAST_USED_ACCOUNT_TYPE, contact.accountType ?: device_only)
         }
 
-        refreshContacts()
+        refreshContactsInternal()
+        return true
     }
 
     fun getLastUsedAccount(): Account? {
@@ -366,6 +368,7 @@ class ContactsViewModel(
     private fun getAccountWithMostContacts(): Account? {
         val accounts = _availableAccountsForMoving.value
         if (accounts.isEmpty()) return null
+        val writableSet = accounts.map { "${it.name}|${it.type}" }.toSet()
 
         val accountCounts = mutableMapOf<String, Account>()
         val counts = mutableMapOf<String, Int>()
@@ -373,8 +376,10 @@ class ContactsViewModel(
         _allContacts.value.forEach { contact ->
             if (contact.accountName != null && contact.accountType != null) {
                 val key = "${contact.accountName}|${contact.accountType}"
-                counts[key] = counts.getOrDefault(key, 0) + 1
-                accountCounts[key] = Account(contact.accountName, contact.accountType)
+                if (writableSet.contains(key)) {
+                    counts[key] = counts.getOrDefault(key, 0) + 1
+                    accountCounts[key] = Account(contact.accountName, contact.accountType)
+                }
             }
         }
 
@@ -600,18 +605,24 @@ class ContactsViewModel(
 
     fun refreshContacts() {
         viewModelScope.launch {
-            try {
-                val freshContacts = contactsRepo.getContacts()
-                _allContacts.value = freshContacts
-                if (isFullContactsLoaded) {
-                    val fullContacts = contactsRepo.getContactsFull()
-                    _allContactsFull.value = fullContacts
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            } finally {
-                _isLoading.value = false
+            refreshContactsInternal()
+        }
+    }
+
+    private suspend fun refreshContactsInternal() {
+        try {
+            val freshContacts = contactsRepo.getContacts()
+            _allContacts.value = freshContacts
+            _availableAccounts.value = contactsRepo.getAvailableAccounts()
+            _availableAccountsForMoving.value = contactsRepo.getAvailableAccountsForMoving()
+            if (isFullContactsLoaded) {
+                val fullContacts = contactsRepo.getContactsFull()
+                _allContactsFull.value = fullContacts
             }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        } finally {
+            _isLoading.value = false
         }
     }
 
@@ -646,11 +657,12 @@ class ContactsViewModel(
         return contactsRepo.getRawContactData(rawContactId)
     }
 
-    fun updateRawContact(rawContactId: String, contact: Contact) {
-        viewModelScope.launch {
-            contactsRepo.updateRawContact(rawContactId, contact)
-            fetchContacts()
+    suspend fun updateRawContact(rawContactId: String, contact: Contact): Boolean {
+        val updated = contactsRepo.updateRawContact(rawContactId, contact)
+        if (updated) {
+            refreshContactsInternal()
         }
+        return updated
     }
 
     fun unmergeAll(contactId: String) {

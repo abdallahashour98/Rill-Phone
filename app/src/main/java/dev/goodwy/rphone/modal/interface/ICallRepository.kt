@@ -11,10 +11,18 @@ data class CallSession(
     val connectTimeMillis: Long = 0L
 )
 
+data class CallAudioEndpoint(
+    val id: String,
+    val name: String,
+    val route: Int,
+    val isActive: Boolean
+)
+
 interface ICallRepository {
     val currentCallSession: StateFlow<CallSession?>
     val allCalls: StateFlow<List<Call>>
     val audioState: StateFlow<CallAudioState?>
+    val audioEndpoints: StateFlow<List<CallAudioEndpoint>>
     val isActivityVisible: StateFlow<Boolean>
 
     fun updateCurrentCallSession(session: CallSession?)
@@ -31,6 +39,7 @@ interface ICallRepository {
     fun mute(muted: Boolean)
     fun toggleMute()
     fun setAudioRoute(route: Int)
+    fun selectAudioEndpoint(endpointId: String)
     fun cycleAudioRoute()
     fun mergeCalls()
 }

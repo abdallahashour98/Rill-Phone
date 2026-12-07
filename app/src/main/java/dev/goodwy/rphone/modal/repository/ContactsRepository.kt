@@ -5,6 +5,7 @@ import android.accounts.Account
 import android.accounts.AccountManager
 import android.content.ContentProviderOperation
 import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
@@ -24,6 +25,7 @@ import dev.goodwy.rphone.modal.`interface`.IContactsRepository
 import androidx.core.net.toUri
 import androidx.core.graphics.scale
 import dev.goodwy.rphone.controller.util.CallBackgroundStore
+import dev.goodwy.rphone.controller.util.ContactAccountHelper
 import dev.goodwy.rphone.controller.util.ContactDumpUtils
 import dev.goodwy.rphone.controller.util.areNumbersEqual
 import dev.goodwy.rphone.controller.util.deduplicateNumbers
@@ -659,7 +661,10 @@ class ContactsRepository(
     private fun getPhotoBytes(uriString: String): ByteArray? {
         return try {
             val uri = uriString.toUri()
-            val bitmap = context.contentResolver.openInputStream(uri)?.use { inputStream ->
+            val stream = context.contentResolver.openInputStream(uri)
+                ?: ContactsContract.Contacts.openContactPhotoInputStream(context.contentResolver, uri, true)
+                ?: return null
+            val bitmap = stream.use { inputStream ->
                 BitmapFactory.decodeStream(inputStream)
             } ?: return null
 
@@ -738,369 +743,311 @@ class ContactsRepository(
         return Pair(null, null)
     }
 
-    override suspend fun saveContact(contact: Contact) = withContext(Dispatchers.IO) {
-        if (contact.isPrivate) {
-            // Check whether such a private contact already exists
-            val existingPrivate = privateContactDao.getAll().find {
-                it.phoneNumbersJson.contains(contact.phoneNumbers.firstOrNull() ?: "")
-            }
+    private fun hasWriteContactsPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.WRITE_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+    }
 
-            val entity = PrivateContactEntity.fromContact(contact)
-            if (existingPrivate != null) {
-                privateContactDao.update(entity.copy(localId = existingPrivate.localId))
-            } else if (entity.localId == 0L) {
-                privateContactDao.insert(entity)
-            } else {
-                privateContactDao.update(entity)
+    private fun getWritableContactsSyncAdapterTypes(): Set<String> {
+        return try {
+            ContentResolver.getSyncAdapterTypes()
+                .filter { it.authority == ContactsContract.AUTHORITY && it.supportsUploading() }
+                .map { it.accountType }
+                .toSet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun appendInsertDataOps(
+        ops: ArrayList<ContentProviderOperation>,
+        contact: Contact,
+        photoBytes: ByteArray?,
+        rawContactId: String? = null,
+        rawContactBackRefIndex: Int? = null
+    ) {
+        fun newDataInsert(): ContentProviderOperation.Builder {
+            val builder = ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+            if (rawContactBackRefIndex != null) {
+                builder.withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactBackRefIndex)
+            } else if (rawContactId != null) {
+                builder.withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
             }
-            return@withContext
+            return builder
+        }
+
+        // Name with all components
+        val nameBuilder = newDataInsert()
+            .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+            .withValue(CommonDataKinds.StructuredName.DISPLAY_NAME, contact.displayName)
+
+        if (contact.namePrefix.isNotBlank()) {
+            nameBuilder.withValue(CommonDataKinds.StructuredName.PREFIX, contact.namePrefix)
+        }
+        if (contact.givenName.isNotBlank()) {
+            nameBuilder.withValue(CommonDataKinds.StructuredName.GIVEN_NAME, contact.givenName)
+        }
+        if (contact.middleName.isNotBlank()) {
+            nameBuilder.withValue(CommonDataKinds.StructuredName.MIDDLE_NAME, contact.middleName)
+        }
+        if (contact.familyName.isNotBlank()) {
+            nameBuilder.withValue(CommonDataKinds.StructuredName.FAMILY_NAME, contact.familyName)
+        }
+        if (contact.nameSuffix.isNotBlank()) {
+            nameBuilder.withValue(CommonDataKinds.StructuredName.SUFFIX, contact.nameSuffix)
+        }
+        ops.add(nameBuilder.build())
+
+        // Nickname
+        if (contact.nickname.isNotBlank()) {
+            ops.add(
+                newDataInsert()
+                    .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Nickname.CONTENT_ITEM_TYPE)
+                    .withValue(CommonDataKinds.Nickname.NAME, contact.nickname)
+                    .withValue(CommonDataKinds.Nickname.TYPE, CommonDataKinds.Nickname.TYPE_DEFAULT)
+                    .build()
+            )
+        }
+
+        // Organization
+        if (contact.company.isNotBlank() || contact.jobTitle.isNotBlank()) {
+            ops.add(
+                newDataInsert()
+                    .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Organization.CONTENT_ITEM_TYPE)
+                    .withValue(CommonDataKinds.Organization.COMPANY, contact.company)
+                    .withValue(CommonDataKinds.Organization.TITLE, contact.jobTitle)
+                    .build()
+            )
+        }
+
+        // Photo
+        if (photoBytes != null) {
+            ops.add(
+                newDataInsert()
+                    .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Photo.CONTENT_ITEM_TYPE)
+                    .withValue(CommonDataKinds.Photo.PHOTO, photoBytes)
+                    .build()
+            )
+        }
+
+        // Phone numbers: preserve details and ensure no entry from phoneNumbers is lost
+        val mergedPhoneDetails = if (contact.phoneDetails.isNotEmpty()) {
+            val existingNumbers = contact.phoneDetails.map { it.number }
+            val extras = contact.phoneNumbers
+                .filter { num -> num.isNotBlank() && existingNumbers.none { areNumbersEqual(it, num) } }
+                .map { ContactPhoneDetail(type = CommonDataKinds.Phone.TYPE_MOBILE, number = it) }
+            (contact.phoneDetails.filter { it.number.isNotBlank() } + extras)
+        } else {
+            contact.phoneNumbers
+                .filter { it.isNotBlank() }
+                .map { ContactPhoneDetail(type = CommonDataKinds.Phone.TYPE_MOBILE, number = it) }
+        }
+
+        mergedPhoneDetails.forEach { phoneDetail ->
+            val phoneOp = newDataInsert()
+                .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
+                .withValue(CommonDataKinds.Phone.NUMBER, phoneDetail.number)
+                .withValue(CommonDataKinds.Phone.TYPE, phoneDetail.type)
+                .withValue(CommonDataKinds.Phone.IS_PRIMARY, if (phoneDetail.isPrimary) 1 else 0)
+            if (phoneDetail.label != null) {
+                phoneOp.withValue(CommonDataKinds.Phone.LABEL, phoneDetail.label)
+            }
+            ops.add(phoneOp.build())
+        }
+
+        // Emails
+        contact.emails.filter { it.value.isNotBlank() }.forEach { email ->
+            val emailOp = newDataInsert()
+                .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Email.CONTENT_ITEM_TYPE)
+                .withValue(CommonDataKinds.Email.ADDRESS, email.value)
+                .withValue(CommonDataKinds.Email.TYPE, email.type)
+            if (email.label != null) {
+                emailOp.withValue(CommonDataKinds.Email.LABEL, email.label)
+            }
+            ops.add(emailOp.build())
+        }
+
+        // Addresses
+        contact.addresses.filter { it.formattedAddress.isNotBlank() }.forEach { address ->
+            val addrOp = newDataInsert()
+                .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.StructuredPostal.CONTENT_ITEM_TYPE)
+                .withValue(CommonDataKinds.StructuredPostal.FORMATTED_ADDRESS, address.formattedAddress)
+                .withValue(CommonDataKinds.StructuredPostal.TYPE, address.type)
+            if (address.label != null) {
+                addrOp.withValue(CommonDataKinds.StructuredPostal.LABEL, address.label)
+            }
+            ops.add(addrOp.build())
+        }
+
+        // Events
+        contact.events.filter { it.date.isNotBlank() }.forEach { event ->
+            val eventOp = newDataInsert()
+                .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Event.CONTENT_ITEM_TYPE)
+                .withValue(CommonDataKinds.Event.START_DATE, event.date)
+                .withValue(CommonDataKinds.Event.TYPE, event.type)
+            if (event.label != null) {
+                eventOp.withValue(CommonDataKinds.Event.LABEL, event.label)
+            }
+            ops.add(eventOp.build())
+        }
+
+        // Notes
+        if (!contact.notes.isNullOrBlank()) {
+            ops.add(
+                newDataInsert()
+                    .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Note.CONTENT_ITEM_TYPE)
+                    .withValue(CommonDataKinds.Note.NOTE, contact.notes)
+                    .build()
+            )
+        }
+    }
+
+    override suspend fun saveContact(contact: Contact): Boolean = withContext(Dispatchers.IO) {
+        if (contact.isPrivate) {
+            return@withContext try {
+                val entity = PrivateContactEntity.fromContact(contact)
+                if (entity.localId != 0L) {
+                    privateContactDao.update(entity)
+                } else {
+                    privateContactDao.insert(entity)
+                }
+                true
+            } catch (e: Exception) {
+                e.printStackTrace()
+                false
+            }
+        }
+
+        if (!hasWriteContactsPermission()) {
+            android.util.Log.w("ContactsRepository", "saveContact aborted: WRITE_CONTACTS permission not granted")
+            return@withContext false
         }
 
         val ops = ArrayList<ContentProviderOperation>()
         val photoBytes = contact.photoUri?.let { getPhotoBytes(it) }
+        val writableSyncTypes = getWritableContactsSyncAdapterTypes()
 
-        if (contact.id.isEmpty() || contact.id == "0") {
-            // New Contact
+        val isNew = contact.id.isEmpty() || contact.id == "0" || contact.id == "null"
+        var resolvedExistingId: String? = null
+        var createdRawContactFallback = false
+        var existingRawIdsForMerge: List<Long> = emptyList()
+
+        if (isNew) {
+            val (normalizedName, normalizedType) = ContactAccountHelper.normalizeStorageAccount(
+                contact.accountName,
+                contact.accountType,
+                writableSyncTypes
+            )
             val rawContactIndex = ops.size
             ops.add(
                 ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
-                    .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, contact.accountType)
-                    .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, contact.accountName)
+                    .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, normalizedType)
+                    .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, normalizedName)
                     .withValue(
                         ContactsContract.RawContacts.AGGREGATION_MODE,
                         ContactsContract.RawContacts.AGGREGATION_MODE_DISABLED
                     )
                     .build()
             )
-
-            // Name with all components
-            val nameBuilder = ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactIndex)
-                .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
-                .withValue(CommonDataKinds.StructuredName.DISPLAY_NAME, contact.displayName)
-
-            if (contact.namePrefix.isNotBlank()) {
-                nameBuilder.withValue(CommonDataKinds.StructuredName.PREFIX, contact.namePrefix)
-            }
-            if (contact.givenName.isNotBlank()) {
-                nameBuilder.withValue(CommonDataKinds.StructuredName.GIVEN_NAME, contact.givenName)
-            }
-            if (contact.middleName.isNotBlank()) {
-                nameBuilder.withValue(CommonDataKinds.StructuredName.MIDDLE_NAME, contact.middleName)
-            }
-            if (contact.familyName.isNotBlank()) {
-                nameBuilder.withValue(CommonDataKinds.StructuredName.FAMILY_NAME, contact.familyName)
-            }
-            if (contact.nameSuffix.isNotBlank()) {
-                nameBuilder.withValue(CommonDataKinds.StructuredName.SUFFIX, contact.nameSuffix)
-            }
-            ops.add(nameBuilder.build())
-
-            // Nickname
-            if (contact.nickname.isNotBlank()) {
-                ops.add(
-                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactIndex)
-                        .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Nickname.CONTENT_ITEM_TYPE)
-                        .withValue(CommonDataKinds.Nickname.NAME, contact.nickname)
-                        .withValue(CommonDataKinds.Nickname.TYPE, CommonDataKinds.Nickname.TYPE_DEFAULT)
-                        .build()
-                )
-            }
-
-            // Organization
-            if (contact.company.isNotBlank() || contact.jobTitle.isNotBlank()) {
-                ops.add(
-                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactIndex)
-                        .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Organization.CONTENT_ITEM_TYPE)
-                        .withValue(CommonDataKinds.Organization.COMPANY, contact.company)
-                        .withValue(CommonDataKinds.Organization.TITLE, contact.jobTitle)
-                        .build()
-                )
-            }
-
-            // Photo
-            if (photoBytes != null) {
-                ops.add(
-                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactIndex)
-                        .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Photo.CONTENT_ITEM_TYPE)
-                        .withValue(CommonDataKinds.Photo.PHOTO, photoBytes)
-                        .build()
-                )
-            }
-
-            // Phone numbers with details
-            if (contact.phoneDetails.isNotEmpty()) {
-                contact.phoneDetails.forEach { phoneDetail ->
-                    ops.add(
-                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                            .withValueBackReference(
-                                ContactsContract.Data.RAW_CONTACT_ID,
-                                rawContactIndex
-                            )
-                            .withValue(
-                                ContactsContract.Data.MIMETYPE,
-                                CommonDataKinds.Phone.CONTENT_ITEM_TYPE
-                            )
-                            .withValue(CommonDataKinds.Phone.NUMBER, phoneDetail.number)
-                            .withValue(CommonDataKinds.Phone.TYPE, phoneDetail.type)
-                            .withValue(CommonDataKinds.Phone.LABEL, phoneDetail.label)
-                            .withValue(
-                                CommonDataKinds.Phone.IS_PRIMARY,
-                                if (phoneDetail.isPrimary) 1 else 0
-                            )
-                            .build()
-                    )
-                }
-            } else {
-                // Private users don't have phoneDetails
-                contact.phoneNumbers.forEach { number ->
-                    ops.add(
-                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                            .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactIndex)
-                            .withValue(
-                                ContactsContract.Data.MIMETYPE,
-                                CommonDataKinds.Phone.CONTENT_ITEM_TYPE
-                            )
-                            .withValue(CommonDataKinds.Phone.NUMBER, number)
-                            .withValue(
-                                CommonDataKinds.Phone.TYPE,
-                                CommonDataKinds.Phone.TYPE_MOBILE
-                            )
-                            .build()
-                    )
-                }
-            }
-
-            // Emails
-            contact.emails.forEach { email ->
-                ops.add(
-                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactIndex)
-                        .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Email.CONTENT_ITEM_TYPE)
-                        .withValue(CommonDataKinds.Email.ADDRESS, email.value)
-                        .withValue(CommonDataKinds.Email.TYPE, email.type)
-                        .withValue(CommonDataKinds.Email.LABEL, email.label)
-                        .build()
-                )
-            }
-
-            // Addresses
-            contact.addresses.forEach { address ->
-                ops.add(
-                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactIndex)
-                        .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.StructuredPostal.CONTENT_ITEM_TYPE)
-                        .withValue(CommonDataKinds.StructuredPostal.FORMATTED_ADDRESS, address.formattedAddress)
-                        .withValue(CommonDataKinds.StructuredPostal.TYPE, address.type)
-                        .withValue(CommonDataKinds.StructuredPostal.LABEL, address.label)
-                        .build()
-                )
-            }
-
-            // Events
-            contact.events.forEach { event ->
-                ops.add(
-                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactIndex)
-                        .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Event.CONTENT_ITEM_TYPE)
-                        .withValue(CommonDataKinds.Event.START_DATE, event.date)
-                        .withValue(CommonDataKinds.Event.TYPE, event.type)
-                        .withValue(CommonDataKinds.Event.LABEL, event.label)
-                        .build()
-                )
-            }
-
-            // Notes
-            if (contact.notes != null) {
-                ops.add(
-                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, rawContactIndex)
-                        .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Note.CONTENT_ITEM_TYPE)
-                        .withValue(CommonDataKinds.Note.NOTE, contact.notes)
-                        .build()
-                )
-            }
+            appendInsertDataOps(
+                ops = ops,
+                contact = contact,
+                photoBytes = photoBytes,
+                rawContactBackRefIndex = rawContactIndex
+            )
         } else {
-            // Update existing contact
-            val rawContactIds = getRawContactIds(contact.id)
-            if (rawContactIds.isEmpty()) return@withContext
+            resolvedExistingId = if (contact.id.toLongOrNull() != null) {
+                contact.id
+            } else {
+                resolveLookupKey(contact.id)
+            }
+            if (resolvedExistingId.isNullOrBlank()) return@withContext false
 
-            rawContactIds.forEach { rawContactId ->
-                // Update Account (Move contact)
-                ops.add(
-                    ContentProviderOperation.newUpdate(ContactsContract.RawContacts.CONTENT_URI)
-                        .withSelection("${ContactsContract.RawContacts._ID}=?", arrayOf(rawContactId))
-                        .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, contact.accountType)
-                        .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, contact.accountName)
-                        .build()
-                )
+            val rawContacts = getRawContactsForContact(resolvedExistingId)
+            if (rawContacts.isEmpty()) return@withContext false
 
-                // Delete all existing data
+            val writableRaws = rawContacts.filter { raw ->
+                !ContactAccountHelper.isReadOnlyMessagingAccountType(raw.accountType) &&
+                    !ContactAccountHelper.isSyntheticSimAccountType(raw.accountType)
+            }
+
+            if (writableRaws.isNotEmpty()) {
+                val targetRawId = writableRaws.first().rawContactId
                 ops.add(
                     ContentProviderOperation.newDelete(ContactsContract.Data.CONTENT_URI)
-                        .withSelection(
-                            "${ContactsContract.Data.RAW_CONTACT_ID}=?",
-                            arrayOf(rawContactId)
-                        )
+                        .withSelection("${ContactsContract.Data.RAW_CONTACT_ID}=?", arrayOf(targetRawId))
                         .build()
                 )
-
-                // Add new name
-                val nameBuilder = ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                    .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
-                    .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
-                    .withValue(CommonDataKinds.StructuredName.DISPLAY_NAME, contact.displayName)
-
-                if (contact.namePrefix.isNotBlank()) {
-                    nameBuilder.withValue(CommonDataKinds.StructuredName.PREFIX, contact.namePrefix)
-                }
-                if (contact.givenName.isNotBlank()) {
-                    nameBuilder.withValue(CommonDataKinds.StructuredName.GIVEN_NAME, contact.givenName)
-                }
-                if (contact.middleName.isNotBlank()) {
-                    nameBuilder.withValue(CommonDataKinds.StructuredName.MIDDLE_NAME, contact.middleName)
-                }
-                if (contact.familyName.isNotBlank()) {
-                    nameBuilder.withValue(CommonDataKinds.StructuredName.FAMILY_NAME, contact.familyName)
-                }
-                if (contact.nameSuffix.isNotBlank()) {
-                    nameBuilder.withValue(CommonDataKinds.StructuredName.SUFFIX, contact.nameSuffix)
-                }
-                ops.add(nameBuilder.build())
-
-                // Add nickname
-                if (contact.nickname.isNotBlank()) {
-                    ops.add(
-                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                            .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
-                            .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Nickname.CONTENT_ITEM_TYPE)
-                            .withValue(CommonDataKinds.Nickname.NAME, contact.nickname)
-                            .withValue(CommonDataKinds.Nickname.TYPE, CommonDataKinds.Nickname.TYPE_DEFAULT)
-                            .build()
-                    )
-                }
-
-                // Add organization
-                if (contact.company.isNotBlank() || contact.jobTitle.isNotBlank()) {
-                    ops.add(
-                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                            .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
-                            .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Organization.CONTENT_ITEM_TYPE)
-                            .withValue(CommonDataKinds.Organization.COMPANY, contact.company)
-                            .withValue(CommonDataKinds.Organization.TITLE, contact.jobTitle)
-                            .build()
-                    )
-                }
-
-                // Add photo
-                if (photoBytes != null) {
-                    ops.add(
-                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                            .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
-                            .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Photo.CONTENT_ITEM_TYPE)
-                            .withValue(CommonDataKinds.Photo.PHOTO, photoBytes)
-                            .build()
-                    )
-                }
-
-                // Add phone numbers
-                if (contact.phoneDetails.isNotEmpty()) {
-                contact.phoneDetails.forEach { phoneDetail ->
-                    ops.add(
-                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                            .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
-                            .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
-                            .withValue(CommonDataKinds.Phone.NUMBER, phoneDetail.number)
-                            .withValue(CommonDataKinds.Phone.TYPE, phoneDetail.type)
-                            .withValue(CommonDataKinds.Phone.LABEL, phoneDetail.label)
-                            .withValue(CommonDataKinds.Phone.IS_PRIMARY, if (phoneDetail.isPrimary) 1 else 0)
-                            .build()
-                    )
-                }
-                } else {
-                    // Private users don't have phoneDetails
-                    contact.phoneNumbers.forEach { number ->
-                        ops.add(
-                            ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                                .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
-                                .withValue(
-                                    ContactsContract.Data.MIMETYPE,
-                                    CommonDataKinds.Phone.CONTENT_ITEM_TYPE
-                                )
-                                .withValue(CommonDataKinds.Phone.NUMBER, number)
-                                .withValue(
-                                    CommonDataKinds.Phone.TYPE,
-                                    CommonDataKinds.Phone.TYPE_MOBILE
-                                )
-                                .build()
-                        )
-                    }
-                }
-
-                // Add emails
-                contact.emails.forEach { email ->
-                    ops.add(
-                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                            .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
-                            .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Email.CONTENT_ITEM_TYPE)
-                            .withValue(CommonDataKinds.Email.ADDRESS, email.value)
-                            .withValue(CommonDataKinds.Email.TYPE, email.type)
-                            .withValue(CommonDataKinds.Email.LABEL, email.label)
-                            .build()
-                    )
-                }
-
-                // Add addresses
-                contact.addresses.forEach { address ->
-                    ops.add(
-                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                            .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
-                            .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.StructuredPostal.CONTENT_ITEM_TYPE)
-                            .withValue(CommonDataKinds.StructuredPostal.FORMATTED_ADDRESS, address.formattedAddress)
-                            .withValue(CommonDataKinds.StructuredPostal.TYPE, address.type)
-                            .withValue(CommonDataKinds.StructuredPostal.LABEL, address.label)
-                            .build()
-                    )
-                }
-
-                // Add events
-                contact.events.forEach { event ->
-                    ops.add(
-                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                            .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
-                            .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Event.CONTENT_ITEM_TYPE)
-                            .withValue(CommonDataKinds.Event.START_DATE, event.date)
-                            .withValue(CommonDataKinds.Event.TYPE, event.type)
-                            .withValue(CommonDataKinds.Event.LABEL, event.label)
-                            .build()
-                    )
-                }
-
-                // Add notes
-                if (contact.notes != null) {
-                    ops.add(
-                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                            .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
-                            .withValue(ContactsContract.Data.MIMETYPE, CommonDataKinds.Note.CONTENT_ITEM_TYPE)
-                            .withValue(CommonDataKinds.Note.NOTE, contact.notes)
-                            .build()
-                    )
-                }
+                appendInsertDataOps(
+                    ops = ops,
+                    contact = contact,
+                    photoBytes = photoBytes,
+                    rawContactId = targetRawId
+                )
+            } else {
+                // Contact only had read-only sources (e.g. WhatsApp/Telegram): create a local writable RawContact and keep together
+                createdRawContactFallback = true
+                existingRawIdsForMerge = rawContacts.mapNotNull { it.rawContactId.toLongOrNull() }
+                val rawContactIndex = ops.size
+                ops.add(
+                    ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
+                        .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
+                        .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null)
+                        .build()
+                )
+                appendInsertDataOps(
+                    ops = ops,
+                    contact = contact,
+                    photoBytes = photoBytes,
+                    rawContactBackRefIndex = rawContactIndex
+                )
             }
         }
 
         try {
-            contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+            val results = contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+            if (results.isEmpty()) return@withContext false
 
-            // Update favorite status
-            if (contact.id.isNotEmpty() && contact.id != "0") {
-                toggleFavorite(contact.id, contact.isFavorite)
+            if (isNew) {
+                val newRawUri = results.firstOrNull()?.uri
+                val newRawId = newRawUri?.let { ContentUris.parseId(it) }
+                if (newRawId != null && contact.isFavorite) {
+                    val contactId = getContactIdForRawContact(newRawId.toString())
+                    if (!contactId.isNullOrBlank()) {
+                        toggleFavorite(contactId, true)
+                    }
+                }
+            } else {
+                if (createdRawContactFallback) {
+                    val newRawId = results.firstOrNull()?.uri?.let { ContentUris.parseId(it) }
+                    if (newRawId != null && existingRawIdsForMerge.isNotEmpty()) {
+                        mergeRawContactsDirectly((existingRawIdsForMerge + newRawId).distinct())
+                    }
+                }
+                resolvedExistingId?.let { toggleFavorite(it, contact.isFavorite) }
             }
+            true
         } catch (e: Exception) {
             e.printStackTrace()
+            false
+        }
+    }
+
+    private fun getContactIdForRawContact(rawContactId: String): String? {
+        return try {
+            contentResolver.query(
+                ContactsContract.RawContacts.CONTENT_URI,
+                arrayOf(ContactsContract.RawContacts.CONTACT_ID),
+                "${ContactsContract.RawContacts._ID} = ?",
+                arrayOf(rawContactId),
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -1238,34 +1185,14 @@ class ContactsRepository(
 
     override suspend fun getAvailableAccountsForMoving(): List<Account> = withContext(Dispatchers.IO) {
         val sources = LinkedHashSet<Account>()
-        // Accounts
+        val writableSyncTypes = getWritableContactsSyncAdapterTypes()
         try {
-            sources.addAll(AccountManager.get(context).accounts.toList())
+            AccountManager.get(context).accounts
+                .filter { ContactAccountHelper.isWritableContactAccountType(it.type, writableSyncTypes) }
+                .forEach { sources.add(it) }
         } catch (e: SecurityException) {
             e.printStackTrace()
         }
-        // SIM accounts
-        try {
-            val hasPhoneState =
-                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
-            if (hasPhoneState) {
-                val subManager = context.getSystemService(SubscriptionManager::class.java)
-                val subs = subManager?.activeSubscriptionInfoList
-                if (!subs.isNullOrEmpty()) {
-                    subs.forEach { sub ->
-                        val simName = sub.displayName?.toString()?.takeIf { it.isNotBlank() } ?: "SIM ${sub.simSlotIndex + 1}"
-                        sources.add(Account(simName, "SIM_${sub.subscriptionId}"))
-                    }
-                } else {
-                    sources.add(Account("sim_1", "SIM"))
-                }
-            } else {
-                sources.add(Account("sim_1", "SIM"))
-            }
-        } catch (_: Exception) {
-            sources.add(Account("sim_1", "SIM"))
-        }
-
         sources.toList()
     }
 
@@ -2432,7 +2359,11 @@ class ContactsRepository(
         return photoUri
     }
 
-    override suspend fun updateRawContact(rawContactId: String, contact: Contact) = withContext(Dispatchers.IO) {
+    override suspend fun updateRawContact(rawContactId: String, contact: Contact): Boolean = withContext(Dispatchers.IO) {
+        if (!hasWriteContactsPermission()) {
+            android.util.Log.w("ContactsRepository", "updateRawContact aborted: WRITE_CONTACTS permission not granted")
+            return@withContext false
+        }
         val ops = ArrayList<ContentProviderOperation>()
 
         // 1. StructuredName
@@ -2518,6 +2449,16 @@ class ContactsRepository(
                 mimeType = CommonDataKinds.Organization.CONTENT_ITEM_TYPE,
                 values = values,
                 checkNotEmpty = { true }
+            )
+        } else {
+            ops.add(
+                ContentProviderOperation.newDelete(ContactsContract.Data.CONTENT_URI)
+                    .withSelection(
+                        "${ContactsContract.Data.RAW_CONTACT_ID} = ? AND " +
+                                "${ContactsContract.Data.MIMETYPE} = ?",
+                        arrayOf(rawContactId, CommonDataKinds.Organization.CONTENT_ITEM_TYPE)
+                    )
+                    .build()
             )
         }
 
@@ -2671,7 +2612,8 @@ class ContactsRepository(
         }
 
         try {
-            contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+            val results = contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+            if (results.isEmpty()) return@withContext false
 
             delay(300.milliseconds)
             val afterRawIds = if (contact.id.isNotEmpty() && !contact.id.startsWith("p")) {
@@ -2684,9 +2626,10 @@ class ContactsRepository(
                 // We're trying to restore aggregation
                 findAndMergeByPhoneNumber(contact.id)
             }
-
+            true
         } catch (e: Exception) {
             e.printStackTrace()
+            false
         }
     }
 

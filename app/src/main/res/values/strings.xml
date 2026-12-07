@@ -583,6 +583,8 @@
     <string name="move_to_device_storage">Move to Device Storage</string>
     <string name="contact_moved_successfully">Contact moved successfully</string>
     <string name="save_to_account">Save to Account</string>
+    <string name="contact_save_failed">Failed to save contact. Please check permissions or account settings.</string>
+    <string name="contact_write_permission_required">Contacts write permission is required to save contacts.</string>
     <string name="show_full_history">Show full history</string>
     <string name="contact_qr">Contact QR</string>
     <string name="phone_number">Phone number</string>

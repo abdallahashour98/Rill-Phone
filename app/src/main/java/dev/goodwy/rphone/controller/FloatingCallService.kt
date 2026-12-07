@@ -393,7 +393,10 @@ class FloatingCallService : Service() {
         scope.launch {
             delay(280.milliseconds)
             when (action) {
-                is MenuAction.Speaker    -> callRepository.setAudioRoute(action.route)
+                is MenuAction.Speaker    -> {
+                    dev.goodwy.rphone.controller.util.bluetooth.BluetoothCallAudioHelper.markUserSelectedRoute()
+                    callRepository.setAudioRoute(action.route)
+                }
                 is MenuAction.Mute       -> callRepository.mute(action.mute)
                 is MenuAction.Notes      -> FloatingNotesService.start(action.ctx, action.name, action.number)
                 is MenuAction.BackToCall -> action.ctx.startActivity(
@@ -566,7 +569,14 @@ class FloatingCallService : Service() {
                                 if (isSpeaker) controlBtnActiveColor else controlBtnColor,
                                 isActive = isSpeaker,
                                 modifier = Modifier.weight(1f)
-                            ) { onAction(MenuAction.Speaker(if (isSpeaker) CallAudioState.ROUTE_EARPIECE else CallAudioState.ROUTE_SPEAKER)) }
+                            ) {
+                                val fallbackRoute = if (((audioState?.supportedRouteMask ?: 0) and CallAudioState.ROUTE_BLUETOOTH) != 0) {
+                                    CallAudioState.ROUTE_BLUETOOTH
+                                } else {
+                                    CallAudioState.ROUTE_EARPIECE
+                                }
+                                onAction(MenuAction.Speaker(if (isSpeaker) fallbackRoute else CallAudioState.ROUTE_SPEAKER))
+                            }
                         }
 
                         Spacer(Modifier.height(12.dp))

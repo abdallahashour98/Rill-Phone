@@ -189,7 +189,7 @@ class CallActivity : FragmentActivity() { //ComponentActivity()
                     onDispose { }
                 }
 
-                LaunchedEffect(callState, settingsState, audioState, identity?.isPrivate) {
+                LaunchedEffect(settingsState, identity?.isPrivate) {
                     val keepScreenOn =
                         preferenceManager.getBoolean(PreferenceManager.KEY_KEEP_SCREEN_ON, true)
                     if (keepScreenOn) {
@@ -206,6 +206,21 @@ class CallActivity : FragmentActivity() { //ComponentActivity()
                             e.printStackTrace()
                         }
                     }
+                }
+
+                LaunchedEffect(callState, settingsState, audioState?.route) {
+                    if (callState == Call.STATE_ACTIVE || callState == Call.STATE_DIALING) {
+                        if (preferenceManager.getBoolean(PreferenceManager.KEY_PROXIMITY_SENSOR, true)) {
+                            acquireProximityLock()
+                        } else {
+                            releaseProximityLock()
+                        }
+                    } else {
+                        releaseProximityLock()
+                    }
+                }
+
+                LaunchedEffect(callState, displayCall) {
                     when (callState) {
                         Call.STATE_ACTIVE -> {
                             if (preferenceManager.getBoolean(PreferenceManager.KEY_VIBRATE_ON_ANSWER, true)) {
@@ -217,99 +232,87 @@ class CallActivity : FragmentActivity() { //ComponentActivity()
                                     }
                                 )
                             }
-                            if (preferenceManager.getBoolean(PreferenceManager.KEY_PROXIMITY_SENSOR, true)) {
-                                acquireProximityLock()
-                            } else {
-                                releaseProximityLock()
-                            }
-                        }
-
-                        Call.STATE_DIALING -> {
-                            if (preferenceManager.getBoolean(PreferenceManager.KEY_PROXIMITY_SENSOR, true)) {
-                                acquireProximityLock()
-                            } else {
-                                releaseProximityLock()
-                            }
                         }
 
                         Call.STATE_DISCONNECTED -> {
                             isHandlingDisconnect = true
-                            val disconnectCause = displayCall?.details?.disconnectCause
-                            val disconnectCauseCode = disconnectCause?.code
-                            val isCallBusy = disconnectCause.isBusy()
-                            val isCallRejected = disconnectCause.isRejected()
+                            try {
+                                val disconnectCause = displayCall?.details?.disconnectCause
+                                val disconnectCauseCode = disconnectCause?.code
+                                val isCallBusy = disconnectCause.isBusy()
+                                val isCallRejected = disconnectCause.isRejected()
 
-                            if (isCallBusy || isCallRejected || preferenceManager.getBoolean(PreferenceManager.KEY_VIBRATE_ON_HANGUP, false)) {
-                                this@CallActivity.window?.decorView?.performHapticFeedback(
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                        HapticFeedbackConstants.REJECT
-                                    } else {
-                                        HapticFeedbackConstants.LONG_PRESS
-                                    }
-                                )
-                            }
-                            releaseProximityLock()
-                            val isUnansweredIncoming = session?.call?.let { c ->
-                                (c.details?.callDirection == Call.Details.DIRECTION_INCOMING || c.state == Call.STATE_RINGING) &&
-                                        callViewModel.allCalls.value.none { it.state == Call.STATE_ACTIVE }
-                            } ?: false
-
-                            val isOutgoing = displayCall?.details?.callDirection == Call.Details.DIRECTION_OUTGOING
-                            val isUnansweredOutgoing = isOutgoing && !hasEverBeenActive && (displayCall?.details?.connectTimeMillis ?: 0L) == 0L
-                            val hasNoOtherCalls = callViewModel.allCalls.value.none { it != displayCall && it.state != Call.STATE_DISCONNECTED }
-                            val redialEnabled = preferenceManager.getBoolean(PreferenceManager.KEY_REDIAL_UNANSWERED, true)
-
-                            val canOfferRedial = disconnectCauseCode != android.telecom.DisconnectCause.LOCAL &&
-                                disconnectCauseCode != android.telecom.DisconnectCause.CANCELED
-
-                            val rawCallNumber = displayCall?.details?.handle?.schemeSpecificPart.orEmpty()
-                            val candidateNumber = rawCallNumber.ifBlank { outgoingDialNumber }
-                            val dialableNumber = if (candidateNumber.isNotBlank() && !candidateNumber.contains("•")) {
-                                candidateNumber
-                            } else {
-                                val matchedAlias = dev.goodwy.rphone.controller.util.alias.CallerAliasManager.aliases.value.find {
-                                    (identity != null && it.aliasName.equals(identity.name, ignoreCase = true)) ||
-                                    (candidateNumber.isNotBlank() && it.cleanNumber == dev.goodwy.rphone.controller.util.alias.CallerAlias.cleanPhoneNumber(candidateNumber))
+                                if (isCallBusy || isCallRejected || preferenceManager.getBoolean(PreferenceManager.KEY_VIBRATE_ON_HANGUP, false)) {
+                                    this@CallActivity.window?.decorView?.performHapticFeedback(
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                            HapticFeedbackConstants.REJECT
+                                        } else {
+                                            HapticFeedbackConstants.LONG_PRESS
+                                        }
+                                    )
                                 }
-                                matchedAlias?.rawNumber ?: (identity?.number ?: "").filter { it.isDigit() || it == '+' || it == '*' || it == '#' }
-                            }
+                                releaseProximityLock()
+                                val isUnansweredIncoming = session?.call?.let { c ->
+                                    (c.details?.callDirection == Call.Details.DIRECTION_INCOMING || c.state == Call.STATE_RINGING) &&
+                                            callViewModel.allCalls.value.none { it.state == Call.STATE_ACTIVE }
+                                } ?: false
 
-                            if (isUnansweredOutgoing && hasNoOtherCalls && redialEnabled && canOfferRedial && dialableNumber.isNotBlank()) {
-                                val reasonText = when {
-                                    isCallBusy -> getString(R.string.call_status_busy)
-                                    isCallRejected -> getString(R.string.call_status_rejected)
-                                    else -> getString(R.string.call_status_unanswered)
-                                }
-                                if (isCallBusy || isCallRejected) {
-                                    delay(1200.milliseconds)
-                                }
-                                redialTarget = dev.goodwy.rphone.view.components.RedialTarget(
-                                    name = identity?.name ?: dialableNumber,
-                                    number = identity?.number ?: dialableNumber,
-                                    dialNumber = dialableNumber,
-                                    photoUri = identity?.photoUri,
-                                    backgroundUri = identity?.backgroundUri,
-                                    phoneAccountHandle = displayCall?.details?.accountHandle,
-                                    reason = reasonText
-                                )
-                                isHandlingDisconnect = false
-                            } else {
-                                if (isUnansweredIncoming) {
-                                    isHandlingDisconnect = false
-                                    dismissCallScreen()
+                                val isOutgoing = displayCall?.details?.callDirection == Call.Details.DIRECTION_OUTGOING
+                                val isUnansweredOutgoing = isOutgoing && !hasEverBeenActive && (displayCall?.details?.connectTimeMillis ?: 0L) == 0L
+                                val hasNoOtherCalls = callViewModel.allCalls.value.none { it != displayCall && it.state != Call.STATE_DISCONNECTED }
+                                val redialEnabled = preferenceManager.getBoolean(PreferenceManager.KEY_REDIAL_UNANSWERED, true)
+
+                                val canOfferRedial = disconnectCauseCode != android.telecom.DisconnectCause.LOCAL &&
+                                    disconnectCauseCode != android.telecom.DisconnectCause.CANCELED
+
+                                val rawCallNumber = displayCall?.details?.handle?.schemeSpecificPart.orEmpty()
+                                val candidateNumber = rawCallNumber.ifBlank { outgoingDialNumber }
+                                val dialableNumber = if (candidateNumber.isNotBlank() && !candidateNumber.contains("•")) {
+                                    candidateNumber
                                 } else {
-                                    if (isCallBusy || isCallRejected) {
-                                        delay(2500.milliseconds)
-                                    } else {
-                                        delay(350.milliseconds)
+                                    val matchedAlias = dev.goodwy.rphone.controller.util.alias.CallerAliasManager.aliases.value.find {
+                                        (identity != null && it.aliasName.equals(identity.name, ignoreCase = true)) ||
+                                        (candidateNumber.isNotBlank() && it.cleanNumber == dev.goodwy.rphone.controller.util.alias.CallerAlias.cleanPhoneNumber(candidateNumber))
                                     }
-                                    isHandlingDisconnect = false
-                                    dismissCallScreen()
+                                    matchedAlias?.rawNumber ?: (identity?.number ?: "").filter { it.isDigit() || it == '+' || it == '*' || it == '#' }
                                 }
+
+                                if (isUnansweredOutgoing && hasNoOtherCalls && redialEnabled && canOfferRedial && dialableNumber.isNotBlank()) {
+                                    val reasonText = when {
+                                        isCallBusy -> getString(R.string.call_status_busy)
+                                        isCallRejected -> getString(R.string.call_status_rejected)
+                                        else -> getString(R.string.call_status_unanswered)
+                                    }
+                                    if (isCallBusy || isCallRejected) {
+                                        delay(1200.milliseconds)
+                                    }
+                                    redialTarget = dev.goodwy.rphone.view.components.RedialTarget(
+                                        name = identity?.name ?: dialableNumber,
+                                        number = identity?.number ?: dialableNumber,
+                                        dialNumber = dialableNumber,
+                                        photoUri = identity?.photoUri,
+                                        backgroundUri = identity?.backgroundUri,
+                                        phoneAccountHandle = displayCall?.details?.accountHandle,
+                                        reason = reasonText
+                                    )
+                                } else {
+                                    if (isUnansweredIncoming) {
+                                        dismissCallScreen()
+                                    } else {
+                                        if (isCallBusy || isCallRejected) {
+                                            delay(2500.milliseconds)
+                                        } else {
+                                            delay(350.milliseconds)
+                                        }
+                                        dismissCallScreen()
+                                    }
+                                }
+                            } finally {
+                                isHandlingDisconnect = false
                             }
                         }
 
-                        else -> releaseProximityLock()
+                        else -> Unit
                     }
 
                     if (session == null && redialTarget == null && !isHandlingDisconnect) {
@@ -747,7 +750,8 @@ class CallActivity : FragmentActivity() { //ComponentActivity()
     }
 
     private fun acquireProximityLock() {
-        val route = callViewModel.audioState.value?.route
+        val route = callViewModel.audioEndpoints.value.firstOrNull { it.isActive }?.route
+            ?: callViewModel.audioState.value?.route
         val isHandsFree = route == android.telecom.CallAudioState.ROUTE_SPEAKER ||
                 route == android.telecom.CallAudioState.ROUTE_BLUETOOTH ||
                 route == android.telecom.CallAudioState.ROUTE_WIRED_HEADSET

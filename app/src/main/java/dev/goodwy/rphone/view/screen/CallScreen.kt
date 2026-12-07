@@ -133,6 +133,7 @@ fun ExpressiveCallScreen(
     // telecomManager removed as it's now handled by ViewModel
 
     val allCalls by callViewModel.allCalls.collectAsStateWithLifecycle()
+    val audioEndpoints by callViewModel.audioEndpoints.collectAsStateWithLifecycle()
     val otherCall = remember(allCalls, call) {
         @Suppress("DEPRECATION")
         allCalls.find { it != call && it.state != Call.STATE_DISCONNECTED }
@@ -800,7 +801,8 @@ fun ExpressiveCallScreen(
                             callScreenStyle == PreferenceManager.CALL_SCREEN_STYLE_ONEUI
                     val isSub = showKeypad || showNoteWindow || showMore || showAudioPicker
 
-                    val audioRoute = audioState?.route ?: CallAudioState.ROUTE_EARPIECE
+                    val activeEndpoint = audioEndpoints.firstOrNull { it.isActive }
+                    val audioRoute = activeEndpoint?.route ?: audioState?.route ?: CallAudioState.ROUTE_EARPIECE
                     val audioIcon = when (audioRoute) {
                         CallAudioState.ROUTE_SPEAKER -> Icons.AutoMirrored.Rounded.VolumeUp
                         CallAudioState.ROUTE_BLUETOOTH -> Icons.Rounded.Bluetooth
@@ -811,29 +813,32 @@ fun ExpressiveCallScreen(
                     val audioLabel = when (audioRoute) {
                         CallAudioState.ROUTE_SPEAKER -> stringResource(R.string.audio_route_speaker)
                         CallAudioState.ROUTE_BLUETOOTH -> {
+                            val endpointBtName = activeEndpoint?.name?.takeIf { it.isNotBlank() }
                             val hasBtPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                                 ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
                             } else true
-                            val name = if (hasBtPerm) {
+                            val legacyBtName = if (endpointBtName == null && hasBtPerm) {
                                 try { audioState?.activeBluetoothDevice?.name } catch (_: Exception) { null }
                             } else null
-                            name ?: bluetoothLabel
+                            endpointBtName ?: legacyBtName ?: bluetoothLabel
                         }
                         CallAudioState.ROUTE_WIRED_HEADSET -> stringResource(R.string.audio_route_headset)
                         else -> stringResource(R.string.audio_route_handset)
                     }
-                    val hasExternalRoutes = remember(audioState) {
+                    val hasExternalRoutes = remember(audioState, audioEndpoints) {
                         val supported = audioState?.supportedRouteMask ?: 0
-                        (supported and CallAudioState.ROUTE_BLUETOOTH) != 0 ||
-                                (supported and CallAudioState.ROUTE_WIRED_HEADSET) != 0
+                        audioEndpoints.any {
+                            it.route == CallAudioState.ROUTE_BLUETOOTH || it.route == CallAudioState.ROUTE_WIRED_HEADSET
+                        } || (supported and CallAudioState.ROUTE_BLUETOOTH) != 0 ||
+                            (supported and CallAudioState.ROUTE_WIRED_HEADSET) != 0
                     }
 
                     val messageIcon = ImageVector.vectorResource(id = R.drawable.ic_message_outline)
 
                     val allInCallActions = remember(
                         isMuted, showKeypad, audioRoute, audioIcon, audioLabel, hasExternalRoutes, audioState,
-                        isRecording, isPendingRecording, recordingDuration, showNoteWindow, isScreenLocked,
-                        otherCall, callState, isConference, showMore
+                        audioEndpoints, isRecording, isPendingRecording, recordingDuration, showNoteWindow,
+                        isScreenLocked, otherCall, callState, isConference, showMore
                     ) {
                         mapOf(
                             "mute" to InCallActionState(
@@ -1117,19 +1122,61 @@ fun ExpressiveCallScreen(
                                             val speakerLabel = stringResource(R.string.audio_route_speaker)
                                             val headsetLabel = stringResource(R.string.audio_route_headset)
                                             val bluetoothLabel = stringResource(R.string.audio_route_bluetooth)
-                                            val options = remember(supported, handsetLabel, speakerLabel, headsetLabel, bluetoothLabel) {
-                                                mutableListOf<Pair<String, Int>>().apply {
-                                                    if ((supported and CallAudioState.ROUTE_EARPIECE) != 0) add(handsetLabel to CallAudioState.ROUTE_EARPIECE)
-                                                    if ((supported and CallAudioState.ROUTE_SPEAKER) != 0) add(speakerLabel to CallAudioState.ROUTE_SPEAKER)
-                                                    if ((supported and CallAudioState.ROUTE_WIRED_HEADSET) != 0) add(headsetLabel to CallAudioState.ROUTE_WIRED_HEADSET)
-                                                    if ((supported and CallAudioState.ROUTE_BLUETOOTH) != 0) {
-                                                        val hasBtPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                                            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
-                                                        } else true
-                                                        val deviceName = if (hasBtPerm) {
-                                                            try { audioState?.activeBluetoothDevice?.name } catch (_: Exception) { null }
-                                                        } else null
-                                                        add((deviceName ?: bluetoothLabel) to CallAudioState.ROUTE_BLUETOOTH)
+                                            val activeBtDevice = try { audioState?.activeBluetoothDevice } catch (_: Exception) { null }
+
+                                            data class AudioOptionItem(
+                                                val label: String,
+                                                val route: Int,
+                                                val endpointId: String?,
+                                                val isSelected: Boolean
+                                            )
+
+                                            val options = remember(
+                                                audioEndpoints,
+                                                supported,
+                                                audioRoute,
+                                                activeBtDevice,
+                                                handsetLabel,
+                                                speakerLabel,
+                                                headsetLabel,
+                                                bluetoothLabel
+                                            ) {
+                                                if (audioEndpoints.isNotEmpty()) {
+                                                    audioEndpoints.map { ep ->
+                                                        val label = when (ep.route) {
+                                                            CallAudioState.ROUTE_EARPIECE -> handsetLabel
+                                                            CallAudioState.ROUTE_SPEAKER -> speakerLabel
+                                                            CallAudioState.ROUTE_WIRED_HEADSET -> headsetLabel
+                                                            CallAudioState.ROUTE_BLUETOOTH -> ep.name.ifBlank { bluetoothLabel }
+                                                            else -> ep.name
+                                                        }
+                                                        AudioOptionItem(
+                                                            label = label,
+                                                            route = ep.route,
+                                                            endpointId = ep.id,
+                                                            isSelected = ep.isActive
+                                                        )
+                                                    }
+                                                } else {
+                                                    mutableListOf<AudioOptionItem>().apply {
+                                                        if ((supported and CallAudioState.ROUTE_EARPIECE) != 0) {
+                                                            add(AudioOptionItem(handsetLabel, CallAudioState.ROUTE_EARPIECE, null, audioRoute == CallAudioState.ROUTE_EARPIECE))
+                                                        }
+                                                        if ((supported and CallAudioState.ROUTE_SPEAKER) != 0) {
+                                                            add(AudioOptionItem(speakerLabel, CallAudioState.ROUTE_SPEAKER, null, audioRoute == CallAudioState.ROUTE_SPEAKER))
+                                                        }
+                                                        if ((supported and CallAudioState.ROUTE_WIRED_HEADSET) != 0) {
+                                                            add(AudioOptionItem(headsetLabel, CallAudioState.ROUTE_WIRED_HEADSET, null, audioRoute == CallAudioState.ROUTE_WIRED_HEADSET))
+                                                        }
+                                                        if ((supported and CallAudioState.ROUTE_BLUETOOTH) != 0) {
+                                                            val hasBtPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                                                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                                                            } else true
+                                                            val deviceName = if (hasBtPerm) {
+                                                                try { activeBtDevice?.name } catch (_: Exception) { null }
+                                                            } else null
+                                                            add(AudioOptionItem(deviceName ?: bluetoothLabel, CallAudioState.ROUTE_BLUETOOTH, null, audioRoute == CallAudioState.ROUTE_BLUETOOTH))
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1137,8 +1184,8 @@ fun ExpressiveCallScreen(
                                             RillExpressiveCard {
                                                 options.forEach { item ->
                                                     MoreItem(
-                                                        headline = item.first,
-                                                        leadingIcon = when (item.second) {
+                                                        headline = item.label,
+                                                        leadingIcon = when (item.route) {
                                                             CallAudioState.ROUTE_SPEAKER -> Icons.AutoMirrored.Rounded.VolumeUp
                                                             CallAudioState.ROUTE_BLUETOOTH -> Icons.Rounded.Bluetooth
                                                             CallAudioState.ROUTE_WIRED_HEADSET -> Icons.Rounded.Headset
@@ -1146,9 +1193,14 @@ fun ExpressiveCallScreen(
                                                         },
                                                         onClick = {
                                                             view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                                            callViewModel.setAudioRoute(item.second)
+                                                            if (item.endpointId != null) {
+                                                                callViewModel.selectAudioEndpoint(item.endpointId)
+                                                            } else {
+                                                                callViewModel.setAudioRoute(item.route)
+                                                            }
+                                                            showAudioPicker = false
                                                         },
-                                                        isSelected = item.second == audioState?.route
+                                                        isSelected = item.isSelected
                                                     )
                                                 }
                                             }

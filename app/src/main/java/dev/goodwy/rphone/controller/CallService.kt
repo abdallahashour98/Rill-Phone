@@ -20,9 +20,11 @@ import android.os.Build
 import android.provider.BlockedNumberContract
 import android.telecom.Call
 import android.telecom.CallAudioState
+import android.telecom.CallEndpoint
 import android.telecom.DisconnectCause
 import android.telecom.InCallService
 import android.telecom.TelecomManager
+import androidx.annotation.RequiresApi
 import android.widget.Toast
 import dev.goodwy.rphone.R
 import dev.goodwy.rphone.controller.util.PreferenceManager
@@ -198,6 +200,12 @@ class CallService : InCallService() {
                 remoteWaitingCallsState.value = remoteWaitingCallsState.value + call
             }
             updateCallState()
+
+            if (state == Call.STATE_ACTIVE) {
+                tryAutoRouteBluetooth(call)
+                val activeRoute = callRepository.audioState.value?.route ?: CallAudioState.ROUTE_EARPIECE
+                BluetoothCallAudioHelper.applyVoiceQualityParamsIfBluetooth(this@CallService, activeRoute, state)
+            }
 
             if (state == Call.STATE_DISCONNECTED) {
                 val cause = call.details.disconnectCause
@@ -545,9 +553,13 @@ class CallService : InCallService() {
         super.onCallAdded(call)
         CallActivity.userDismissedCallScreen = false
         call.registerCallback(callCallback)
+        @Suppress("DEPRECATION")
         callAudioState?.let { callRepository.updateAudioState(it) }
-        try { setMuted(false) } catch (_: Exception) {}
-        BluetoothCallAudioHelper.onCallAdded(this, call)
+        val hasOtherActiveCalls = calls?.any { it !== call && it.state != Call.STATE_DISCONNECTED } == true
+        if (!hasOtherActiveCalls) {
+            try { setMuted(false) } catch (_: Exception) {}
+        }
+        tryAutoRouteBluetooth(call)
 
         val number = numberOf(call)
         val cnam = if (call.details.callerDisplayNamePresentation == TelecomManager.PRESENTATION_ALLOWED) {
@@ -661,6 +673,7 @@ class CallService : InCallService() {
         super.onCallRemoved(call)
         CallActivity.userDismissedCallScreen = false
         call.unregisterCallback(callCallback)
+        BluetoothCallAudioHelper.onCallRemoved(call)
         remoteWaitingCallsState.value = remoteWaitingCallsState.value - call
         awaitingRingCalls.remove(call)
         blockCheckCalls.remove(call)
@@ -680,6 +693,8 @@ class CallService : InCallService() {
 
         val callsList = callRepository.allCalls.value
         if (callsList.isEmpty()) {
+            BluetoothCallAudioHelper.reset()
+            (callRepository as? CallRepositoryImpl)?.resetAudioSession()
             serviceScope.launch {
                 delay(100.milliseconds)
                 callRepository.updateCurrentCallSession(null)
@@ -691,11 +706,74 @@ class CallService : InCallService() {
         }
     }
 
+    private fun tryAutoRouteBluetooth(call: Call? = callRepository.currentCallSession.value?.call) {
+        val state = callRepository.audioState.value
+        val endpoints = callRepository.audioEndpoints.value
+        val btEndpoint = endpoints.firstOrNull { it.route == CallAudioState.ROUTE_BLUETOOTH }
+        val btAvailable = btEndpoint != null ||
+            ((state?.supportedRouteMask ?: 0) and CallAudioState.ROUTE_BLUETOOTH) != 0
+        val currentRoute = endpoints.firstOrNull { it.isActive }?.route
+            ?: state?.route
+            ?: CallAudioState.ROUTE_EARPIECE
+        BluetoothCallAudioHelper.maybeAutoRouteToBluetooth(
+            service = this,
+            call = call,
+            bluetoothAvailable = btAvailable,
+            currentRoute = currentRoute,
+            routeToBluetooth = {
+                if (btEndpoint != null) {
+                    callRepository.selectAudioEndpoint(btEndpoint.id)
+                } else {
+                    callRepository.setAudioRoute(CallAudioState.ROUTE_BLUETOOTH)
+                }
+            }
+        )
+    }
+
+    private fun onAudioRouteUpdated(route: Int) {
+        val currentSession = callRepository.currentCallSession.value
+        BluetoothCallAudioHelper.applyVoiceQualityParamsIfBluetooth(
+            this,
+            route,
+            currentSession?.state ?: currentSession?.call?.state
+        )
+        tryAutoRouteBluetooth(currentSession?.call)
+        val isUiVisible = callRepository.isActivityVisible.value || CallActivity.isInForeground.value
+        if (!isUiVisible) {
+            currentSession?.call?.let { updateNotification(it) }
+        }
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onCallAudioStateChanged(audioState: CallAudioState?) {
+        @Suppress("DEPRECATION")
         super.onCallAudioStateChanged(audioState)
         callRepository.updateAudioState(audioState)
-        callRepository.currentCallSession.value?.call?.let { updateNotification(it) }
+        onAudioRouteUpdated(audioState?.route ?: CallAudioState.ROUTE_EARPIECE)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    override fun onAvailableCallEndpointsChanged(availableEndpoints: MutableList<CallEndpoint>) {
+        super.onAvailableCallEndpointsChanged(availableEndpoints)
+        (callRepository as? CallRepositoryImpl)?.onAvailableCallEndpointsChanged(availableEndpoints)
+        val activeRoute = callRepository.audioState.value?.route ?: CallAudioState.ROUTE_EARPIECE
+        onAudioRouteUpdated(activeRoute)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    override fun onCallEndpointChanged(callEndpoint: CallEndpoint) {
+        super.onCallEndpointChanged(callEndpoint)
+        (callRepository as? CallRepositoryImpl)?.onCallEndpointChanged(callEndpoint)
+        onAudioRouteUpdated(dev.goodwy.rphone.controller.util.bluetooth.AudioRoutePolicy.endpointTypeToRoute(callEndpoint.endpointType))
+    }
+
+    override fun onMuteStateChanged(isMuted: Boolean) {
+        super.onMuteStateChanged(isMuted)
+        (callRepository as? CallRepositoryImpl)?.onMuteStateChanged(isMuted)
+        val isUiVisible = callRepository.isActivityVisible.value || CallActivity.isInForeground.value
+        if (!isUiVisible) {
+            callRepository.currentCallSession.value?.call?.let { updateNotification(it) }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -726,7 +804,10 @@ class CallService : InCallService() {
                 }
             }
             "TOGGLE_MUTE" -> callRepository.toggleMute()
-            "TOGGLE_SPEAKER" -> callRepository.cycleAudioRoute()
+            "TOGGLE_SPEAKER" -> {
+                BluetoothCallAudioHelper.markUserSelectedRoute()
+                callRepository.cycleAudioRoute()
+            }
             "NOTES_CALL"   -> {
                 val name   = intent.getStringExtra("contact_name") ?: "Unknown"
                 val number = intent.getStringExtra("phone_number") ?: ""

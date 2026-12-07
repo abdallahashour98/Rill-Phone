@@ -1,8 +1,10 @@
 package dev.goodwy.rphone.view.screen
 
+import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
 import android.provider.ContactsContract
@@ -75,6 +77,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import dev.goodwy.rphone.R
@@ -182,40 +185,53 @@ fun ContactEditScreen(
     var tempBackgroundDeleted by remember { mutableStateOf(false) }
 
     var isPrivate by remember(existingContact) { mutableStateOf(existingContact?.isPrivate ?: false) }
-    var selectedAccount by remember(existingContact, availableAccounts) {
-        val lastUsed = contactsVM.getLastUsedAccount()
-        mutableStateOf(
+    var selectedAccount by remember(existingContact) {
+        mutableStateOf<android.accounts.Account?>(
+            if (existingContact != null && !existingContact.isPrivate &&
+                existingContact.accountName != null && existingContact.accountType != null
+            ) {
+                availableAccountsForMoving.find {
+                    it.name == existingContact.accountName && it.type == existingContact.accountType
+                }
+            } else {
+                null
+            }
+        )
+    }
+    var hasUserSelectedAccount by remember(contactId, rawContactId) { mutableStateOf(false) }
+
+    LaunchedEffect(existingContact, availableAccountsForMoving) {
+        if (hasUserSelectedAccount) return@LaunchedEffect
+        if (existingContact != null) {
+            isPrivate = existingContact.isPrivate
+            selectedAccount = if (!existingContact.isPrivate &&
+                existingContact.accountName != null && existingContact.accountType != null
+            ) {
+                availableAccountsForMoving.find {
+                    it.name == existingContact.accountName && it.type == existingContact.accountType
+                }
+            } else {
+                null
+            }
+        } else {
+            val lastUsed = contactsVM.getLastUsedAccount()
             when {
-                // If you're editing an existing private contact
-                existingContact?.isPrivate == true -> {
-                    isPrivate = true
-                    availableAccounts.find {
-                        it.name == existingContact.accountName && it.type == existingContact.accountType
-                    }
-                }
-                // If you're editing an existing public contact
-                existingContact != null && !existingContact.isPrivate -> {
-                    isPrivate = false
-                    availableAccounts.find {
-                        it.name == existingContact.accountName && it.type == existingContact.accountType
-                    }
-                }
-                // New contact from the most recently used account
                 lastUsed != null && lastUsed.name == private_only -> {
                     isPrivate = true
-                    null
+                    selectedAccount = null
                 }
                 lastUsed != null -> {
                     isPrivate = false
-                    availableAccounts.find { it.name == lastUsed.name && it.type == lastUsed.type }
+                    selectedAccount = availableAccountsForMoving.find {
+                        it.name == lastUsed.name && it.type == lastUsed.type
+                    }
                 }
-                // Default: device
                 else -> {
                     isPrivate = false
-                    null
+                    selectedAccount = null
                 }
             }
-        )
+        }
     }
 
     val phoneNumbers = remember(existingContact) {
@@ -306,6 +322,9 @@ fun ContactEditScreen(
     val backgroundAvailable = backgroundContactId != null || backgroundKeys.isNotEmpty()
     val backgroundErrorMessage = stringResource(R.string.contact_call_background_error)
     val backgroundNoTargetMessage = stringResource(R.string.contact_call_background_no_target)
+    val saveFailedMessage = stringResource(R.string.contact_save_failed)
+    val writePermissionMessage = stringResource(R.string.contact_write_permission_required)
+    var isSaving by remember { mutableStateOf(false) }
 
     LaunchedEffect(backgroundContactId, backgroundNumbers) {
         callBackground = CallBackgroundStore.peek(context, backgroundContactId, backgroundNumbers)
@@ -456,6 +475,28 @@ fun ContactEditScreen(
     }
 
     fun saveAndExit() {
+        if (isSaving || isLoadingContact) return
+        isSaving = true
+
+        val validPhoneDetails = phoneDetails.filter { it.number.isNotBlank() }
+        val validPhoneNumbers = if (validPhoneDetails.isNotEmpty()) {
+            validPhoneDetails.map { it.number }
+        } else {
+            phoneNumbers.filter { it.isNotBlank() }
+        }
+        val effectiveAccountName = when {
+            isPrivate -> null
+            selectedAccount != null -> selectedAccount?.name
+            existingContact != null && !existingContact.isPrivate -> existingContact.accountName
+            else -> null
+        }
+        val effectiveAccountType = when {
+            isPrivate -> null
+            selectedAccount != null -> selectedAccount?.type
+            existingContact != null && !existingContact.isPrivate -> existingContact.accountType
+            else -> null
+        }
+
         val contactToSave = Contact(
             id = if (isEditingSource) rawContactData?.id ?: "0" else contactId ?: "0",
             namePrefix = namePrefix,
@@ -466,8 +507,8 @@ fun ContactEditScreen(
             nickname = nickname,
             company = company,
             jobTitle = jobTitle,
-            phoneNumbers = phoneNumbers.filter { it.isNotBlank() },
-            phoneDetails = phoneDetails.filter { it.number.isNotBlank() },
+            phoneNumbers = validPhoneNumbers,
+            phoneDetails = validPhoneDetails,
             emails = emails.filter { it.value.isNotBlank() },
             addresses = addresses.filter { it.formattedAddress.isNotBlank() },
             events = events.filter { it.date.isNotBlank() },
@@ -475,34 +516,48 @@ fun ContactEditScreen(
             photoUri = photoUri,
             isFavorite = isFavorite,
 //            customRingtone=null,
-            accountName = selectedAccount?.name,
-            accountType = selectedAccount?.type,
+            accountName = effectiveAccountName,
+            accountType = effectiveAccountType,
             isPrivate = isPrivate,
         )
         scope.launch {
-            if (isEditingSource && rawContactId != null) {
+            val saved = if (isEditingSource && rawContactId != null) {
                 // Update only the specific RawContact
                 contactsVM.updateRawContact(rawContactId, contactToSave)
             } else if (isPrivate && contactId != null && contactId != "0" && !contactId.startsWith("p")) {
                 // If a contact becomes private and previously had a public ID
                 // First, save it as private
-                contactsVM.saveContact(contactToSave)
-                // Next, we delete the public version
-                contactsVM.deleteContact(contactId)
+                val privateSaved = contactsVM.saveContact(contactToSave)
+                if (privateSaved) {
+                    contactsVM.deleteContact(contactId)
+                }
+                privateSaved
             } else {
                 contactsVM.saveContact(contactToSave)
+            }
+
+            if (!saved) {
+                isSaving = false
+                val hasWritePermission = isPrivate || ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.WRITE_CONTACTS
+                ) == PackageManager.PERMISSION_GRANTED
+                snackbarHostState.showSnackbar(
+                    if (hasWritePermission) saveFailedMessage else writePermissionMessage
+                )
+                return@launch
             }
 
             // Editing the Background
             if (selectedBackgroundUri != null) {
                 // If a new background has been selected, save it
-                val saved = CallBackgroundStore.save(
+                val bgSaved = CallBackgroundStore.save(
                     context,
                     backgroundContactId,
                     backgroundNumbers,
                     selectedBackgroundUri!!
                 )
-                if (saved) {
+                if (bgSaved) {
                     callBackground = CallBackgroundStore.peek(context, backgroundContactId, backgroundNumbers)
                     selectedBackgroundUri = null
                     tempCallBackground = null
@@ -522,6 +577,7 @@ fun ContactEditScreen(
             selectedBackgroundUri = null
             tempCallBackground = null
             tempBackgroundDeleted = false
+            isSaving = false
 
             navigator.navigateUp()
         }
@@ -682,6 +738,7 @@ fun ContactEditScreen(
                                 else "${selectedAccount!!.name}|${selectedAccount!!.type}",
             onDismiss = { showPicker = false },
             onAccountSelected = { account, private ->
+                hasUserSelectedAccount = true
                 selectedAccount = account
                 isPrivate = private
                 // If a contact becomes private, we reset the account
@@ -746,11 +803,10 @@ fun ContactEditScreen(
                     }
                     Button(
                         onClick = {
-                            scope.launch {
-                                saveAndExit()
-                            }
+                            saveAndExit()
                         },
-                        enabled = (namePrefix.isNotBlank() || givenName.isNotBlank() || middleName.isNotBlank() ||
+                        enabled = !isSaving && !isLoadingContact &&
+                                (namePrefix.isNotBlank() || givenName.isNotBlank() || middleName.isNotBlank() ||
                                 familyName.isNotBlank() || nameSuffix.isNotBlank() || nickname.isNotBlank() ||
                                 company.isNotBlank() || jobTitle.isNotBlank()) &&
                                 (phoneNumbers.any { it.isNotBlank() } || emails.map {it.value}.any { it.isNotBlank() }),

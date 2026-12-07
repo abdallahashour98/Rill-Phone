@@ -579,6 +579,8 @@
     <string name="move_to_device_storage">نقل إلى تخزين الجهاز</string>
     <string name="contact_moved_successfully">تم نقل جهة الاتصال بنجاح</string>
     <string name="save_to_account">حفظ في الحساب</string>
+    <string name="contact_save_failed">تعذر حفظ جهة الاتصال. يرجى التحقق من الأذونات أو حساب الحفظ.</string>
+    <string name="contact_write_permission_required">مطلوب إذن تعديل جهات الاتصال لحفظ الرقم.</string>
     <string name="show_full_history">عرض السجل الكامل</string>
     <string name="contact_qr">رمز QR لجهة الاتصال</string>
     <string name="phone_number">رقم الهاتف</string>

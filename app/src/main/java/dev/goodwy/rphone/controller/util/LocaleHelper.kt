@@ -3,9 +3,11 @@ package dev.goodwy.rphone.controller.util
 import android.app.Activity
 import android.app.LocaleManager
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.os.Build
 import android.os.LocaleList
+import android.os.UserManager
 import java.util.Locale
 
 object LocaleHelper {
@@ -17,6 +19,31 @@ object LocaleHelper {
     const val LANGUAGE_GERMAN = "de"
     const val LANGUAGE_FRENCH = "fr"
     const val LANGUAGE_SPANISH = "es"
+    private const val PREFS_NAME = "rill_language_prefs"
+
+    private fun getLanguagePrefs(context: Context): SharedPreferences? {
+        return try {
+            val appContext = context.applicationContext ?: context
+            val deviceContext = appContext.createDeviceProtectedStorageContext()
+            val isUnlocked = try {
+                appContext.getSystemService(UserManager::class.java)?.isUserUnlocked ?: true
+            } catch (_: Exception) {
+                true
+            }
+            if (isUnlocked) {
+                try {
+                    deviceContext.moveSharedPreferencesFrom(appContext, PREFS_NAME)
+                } catch (_: Exception) {}
+            }
+            deviceContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        } catch (_: Exception) {
+            try {
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
 
     data class LanguageOption(
         val code: String,
@@ -37,17 +64,18 @@ object LocaleHelper {
 
     fun getSelectedLanguage(context: Context): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val localeManager = context.getSystemService(LocaleManager::class.java)
-            val locales = localeManager?.applicationLocales
-            if (locales != null && !locales.isEmpty) {
-                val tag = locales[0]?.language
-                if (!tag.isNullOrBlank()) {
-                    return tag
+            try {
+                val localeManager = context.getSystemService(LocaleManager::class.java)
+                val locales = localeManager?.applicationLocales
+                if (locales != null && !locales.isEmpty) {
+                    val tag = locales[0]?.language
+                    if (!tag.isNullOrBlank()) {
+                        return tag
+                    }
                 }
-            }
+            } catch (_: Exception) {}
         }
-        val sp = context.getSharedPreferences("rill_language_prefs", Context.MODE_PRIVATE)
-        return sp.getString(KEY_APP_LANGUAGE, LANGUAGE_AUTO) ?: LANGUAGE_AUTO
+        return getLanguagePrefs(context)?.getString(KEY_APP_LANGUAGE, LANGUAGE_AUTO) ?: LANGUAGE_AUTO
     }
 
     fun getSelectedLanguageLabel(context: Context): String {
@@ -70,8 +98,7 @@ object LocaleHelper {
     }
 
     fun setLanguage(context: Context, langCode: String) {
-        val sp = context.getSharedPreferences("rill_language_prefs", Context.MODE_PRIVATE)
-        sp.edit().putString(KEY_APP_LANGUAGE, langCode).apply()
+        getLanguagePrefs(context)?.edit()?.putString(KEY_APP_LANGUAGE, langCode)?.apply()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val localeManager = context.getSystemService(LocaleManager::class.java)

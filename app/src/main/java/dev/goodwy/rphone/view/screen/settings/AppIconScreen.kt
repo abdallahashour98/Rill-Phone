@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.drawable.toBitmap
+import dev.goodwy.rphone.controller.util.MissedCallBadgeManager
 import dev.goodwy.rphone.controller.util.PreferenceManager
 import dev.goodwy.rphone.view.components.NavigationIcon
 import com.ramcosta.composedestinations.annotation.Destination
@@ -80,6 +81,7 @@ internal fun applyIcon(context: android.content.Context, icons: List<AppIconEntr
             }
         } catch (_: Exception) {}
     }
+    MissedCallBadgeManager.syncBadgeAsync(context)
 }
 
 private fun loadBitmapFromRes(context: android.content.Context, @DrawableRes resId: Int): Bitmap? {

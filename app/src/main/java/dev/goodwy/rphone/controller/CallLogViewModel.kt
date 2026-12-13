@@ -10,9 +10,11 @@ import android.provider.ContactsContract
 import dev.goodwy.rphone.modal.`interface`.ICallLogRepository
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.goodwy.rphone.controller.util.MissedCallBadgeManager
 import dev.goodwy.rphone.controller.util.PreferenceManager
 import dev.goodwy.rphone.modal.data.CallLogEntry
 import dev.goodwy.rphone.modal.data.CallLogFilter
+import dev.goodwy.rphone.widget.RecentCallsWidgetProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -50,6 +52,8 @@ class CallLogViewModel(
     // In-memory cache
     @Volatile private var cachedLogs: List<CallLogEntry> = emptyList()
     @Volatile private var isFetching = false
+    @Volatile private var pendingRefresh = false
+    @Volatile private var lastGroupingEnabled = preferenceManager.isCallLogGroupingEnabled()
     private var debounceJob: Job? = null
 
     // Disk cache file
@@ -63,12 +67,17 @@ class CallLogViewModel(
             debounceJob = viewModelScope.launch {
                 delay(300.milliseconds)
                 fetchLogs(forceRefresh = true)
+                MissedCallBadgeManager.syncBadgeAsync(getApplication())
+                try {
+                    RecentCallsWidgetProvider.refresh(getApplication())
+                } catch (_: Exception) {}
             }
         }
     }
 
     private val contactsChangeObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
+            callLogRepo.invalidateContactCache()
             debounceJob?.cancel()
             debounceJob = viewModelScope.launch {
                 delay(300.milliseconds)
@@ -114,6 +123,11 @@ class CallLogViewModel(
                 preferenceManager.settingsChanged
             ) { logs, filter, _ ->
                 val blockVisibility = preferenceManager.getInt(PreferenceManager.KEY_BLOCK_LOG_VISIBILITY, 0)
+                val groupingNow = preferenceManager.isCallLogGroupingEnabled()
+                if (groupingNow != lastGroupingEnabled) {
+                    lastGroupingEnabled = groupingNow
+                    fetchLogs(forceRefresh = true)
+                }
                 Triple(logs, filter, blockVisibility)
             }.collect { (logs, filter, blockVisibility) ->
                 filterLogs(logs, filter, blockVisibility)
@@ -128,7 +142,9 @@ class CallLogViewModel(
 
             val result = when (filter) {
                 CallLogFilter.All -> baseLogs
-                CallLogFilter.Missed -> baseLogs.filter { it.type == CallLog.Calls.MISSED_TYPE }
+                CallLogFilter.Missed -> baseLogs.filter {
+                    it.type == CallLog.Calls.MISSED_TYPE || CallLog.Calls.MISSED_TYPE in it.types
+                }
                 CallLogFilter.Incoming -> baseLogs.filter { it.type == CallLog.Calls.INCOMING_TYPE }
                 CallLogFilter.Outgoing -> baseLogs.filter { it.type == CallLog.Calls.OUTGOING_TYPE }
                 CallLogFilter.Rejected -> baseLogs.filter { it.type == CallLog.Calls.REJECTED_TYPE }
@@ -171,26 +187,35 @@ class CallLogViewModel(
             _allCallLogs.value = cachedLogs
             return
         }
-        if (isFetching) return
+        if (isFetching) {
+            pendingRefresh = true
+            return
+        }
         viewModelScope.launch {
             fetchLogsInternal()
         }
     }
 
     private suspend fun fetchLogsInternal() {
-        if (isFetching) return
+        if (isFetching) {
+            pendingRefresh = true
+            return
+        }
         isFetching = true
         if (_allCallLogs.value.isEmpty()) {
             _isLoading.value = true
         }
         try {
-            val result = callLogRepo.getCallLogs()
-            val changed = hasLogsChanged(cachedLogs, result)
-            cachedLogs = result
-            if (changed) {
-                _allCallLogs.value = result
-                saveToDisk(result)
-            }
+            do {
+                pendingRefresh = false
+                val result = callLogRepo.getCallLogs()
+                val changed = hasLogsChanged(cachedLogs, result)
+                cachedLogs = result
+                if (changed) {
+                    _allCallLogs.value = result
+                    saveToDisk(result)
+                }
+            } while (pendingRefresh)
         } finally {
             isFetching = false
             _isLoading.value = false
@@ -202,7 +227,7 @@ class CallLogViewModel(
         for (i in oldList.indices) {
             val a = oldList[i]
             val b = newList[i]
-            if (a.id != b.id || a.number != b.number || a.date != b.date || a.type != b.type || a.name != b.name || a.isBlocked != b.isBlocked || a.contactId != b.contactId || a.photoUri != b.photoUri) {
+            if (a.id != b.id || a.number != b.number || a.date != b.date || a.type != b.type || a.name != b.name || a.isBlocked != b.isBlocked || a.contactId != b.contactId || a.photoUri != b.photoUri || a.duration != b.duration || a.types != b.types || a.ids != b.ids) {
                 return true
             }
         }

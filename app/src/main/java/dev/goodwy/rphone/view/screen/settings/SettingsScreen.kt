@@ -535,6 +535,13 @@ fun SettingsScreen(navigator: DestinationsNavigator) {
                 stringResource(R.string.fullscreen_calls_subtitle),
                 stringResource(R.string.caller_alias_title),
                 stringResource(R.string.caller_alias_subtitle),
+                stringResource(R.string.missed_calls_and_logs),
+                stringResource(R.string.missed_call_notifications_title),
+                stringResource(R.string.missed_call_notifications_subtitle),
+                stringResource(R.string.missed_call_icon_badge_title),
+                stringResource(R.string.missed_call_icon_badge_subtitle),
+                stringResource(R.string.call_log_grouping_title),
+                stringResource(R.string.call_log_grouping_subtitle),
             )
         ) { navigator.navigate(CallSettingScreenDestination) },
         SettingsSearchEntry(

@@ -174,7 +174,9 @@ fun CallLogFullScreen(
     val finalFilteredLogs = remember(filteredLogsByContact, selectedFilter) {
         when (selectedFilter) {
             CallLogFilter.All -> filteredLogsByContact
-            CallLogFilter.Missed -> filteredLogsByContact.filter { it.type == CallLog.Calls.MISSED_TYPE }
+            CallLogFilter.Missed -> filteredLogsByContact.filter {
+                it.type == CallLog.Calls.MISSED_TYPE || CallLog.Calls.MISSED_TYPE in it.types
+            }
             CallLogFilter.Incoming -> filteredLogsByContact.filter { it.type == CallLog.Calls.INCOMING_TYPE }
             CallLogFilter.Outgoing -> filteredLogsByContact.filter { it.type == CallLog.Calls.OUTGOING_TYPE }
             CallLogFilter.Rejected -> filteredLogsByContact.filter { it.type == CallLog.Calls.REJECTED_TYPE }

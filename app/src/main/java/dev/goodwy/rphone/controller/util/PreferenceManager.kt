@@ -75,7 +75,7 @@ class PreferenceManager(context: Context) {
         current: Preferences
     ): Boolean {
         fun Preferences.uiSettings() = asMap().filterKeys {
-            it.name != KEY_LAST_OPENED_TAB
+            it.name != KEY_LAST_OPENED_TAB && it.name != KEY_MISSED_CALL_LAST_SEEN_TS
         }
         return previous.uiSettings() != current.uiSettings()
     }
@@ -111,11 +111,13 @@ class PreferenceManager(context: Context) {
 
     private val booleanKeys = java.util.concurrent.ConcurrentHashMap<String, Preferences.Key<Boolean>>()
     private val intKeys = java.util.concurrent.ConcurrentHashMap<String, Preferences.Key<Int>>()
+    private val longKeys = java.util.concurrent.ConcurrentHashMap<String, Preferences.Key<Long>>()
     private val stringKeys = java.util.concurrent.ConcurrentHashMap<String, Preferences.Key<String>>()
     private val floatKeys = java.util.concurrent.ConcurrentHashMap<String, Preferences.Key<Float>>()
 
     private fun boolKey(key: String) = booleanKeys.getOrPut(key) { booleanPreferencesKey(key) }
     private fun intKey(key: String) = intKeys.getOrPut(key) { intPreferencesKey(key) }
+    private fun longKey(key: String) = longKeys.getOrPut(key) { longPreferencesKey(key) }
     private fun stringKey(key: String) = stringKeys.getOrPut(key) { stringPreferencesKey(key) }
     private fun floatKey(key: String) = floatKeys.getOrPut(key) { floatPreferencesKey(key) }
 
@@ -151,6 +153,13 @@ class PreferenceManager(context: Context) {
 
     fun setFloat(key: String, value: Float) {
         scope.launch { dataStore.edit { it[floatKey(key)] = value } }
+    }
+
+    fun getLong(key: String, defaultValue: Long): Long =
+        _prefsCache.value[longKey(key)] ?: defaultValue
+
+    fun setLong(key: String, value: Long) {
+        scope.launch { dataStore.edit { it[longKey(key)] = value } }
     }
 
     /** Returns a map of all preferences in the DataStore for backup purposes. */
@@ -448,6 +457,8 @@ class PreferenceManager(context: Context) {
         const val KEY_DTMF_TONE_VOLUME = "dtmf_tone_volume"
         const val KEY_HAPTIC_LIST_SCROLL = "haptic_list_scroll"
         const val KEY_MISSED_CALL_NOTIFICATIONS = "missed_call_notifications"
+        const val KEY_MISSED_CALL_ICON_BADGE = "missed_call_icon_badge"
+        const val KEY_MISSED_CALL_LAST_SEEN_TS = "missed_call_last_seen_ts"
         const val KEY_SHOW_SIM_ICON_HISTORY = "show_sim_icon_history"
         const val KEY_SEARCH_MATCH_MODE = "search_match_mode"
         const val KEY_QUICK_RESPONSE_ENABLED = "quick_response_enabled"
@@ -755,6 +766,15 @@ class PreferenceManager(context: Context) {
 
     fun isMissedCallCardEnabled(): Boolean = getBoolean(KEY_MISSED_CALL_CARD, true)
     fun setMissedCallCardEnabled(enabled: Boolean) = setBoolean(KEY_MISSED_CALL_CARD, enabled)
+
+    fun isMissedCallNotificationsEnabled(): Boolean = getBoolean(KEY_MISSED_CALL_NOTIFICATIONS, true)
+    fun setMissedCallNotificationsEnabled(enabled: Boolean) = setBoolean(KEY_MISSED_CALL_NOTIFICATIONS, enabled)
+
+    fun isMissedCallIconBadgeEnabled(): Boolean = getBoolean(KEY_MISSED_CALL_ICON_BADGE, true)
+    fun setMissedCallIconBadgeEnabled(enabled: Boolean) = setBoolean(KEY_MISSED_CALL_ICON_BADGE, enabled)
+
+    fun isCallLogGroupingEnabled(): Boolean = getBoolean(KEY_CALL_LOG_GROUPING, true)
+    fun setCallLogGroupingEnabled(enabled: Boolean) = setBoolean(KEY_CALL_LOG_GROUPING, enabled)
 
     fun isAutoDeclineUnknownEnabled(): Boolean = getBoolean(KEY_AUTO_DECLINE_UNKNOWN, false)
     fun setAutoDeclineUnknownEnabled(enabled: Boolean) = setBoolean(KEY_AUTO_DECLINE_UNKNOWN, enabled)

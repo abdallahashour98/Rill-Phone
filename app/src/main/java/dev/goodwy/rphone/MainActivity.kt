@@ -30,6 +30,8 @@ import androidx.fragment.app.FragmentActivity
 import androidx.navigation.compose.rememberNavController
 import dev.goodwy.rphone.controller.util.PreferenceManager
 import dev.goodwy.rphone.controller.CallActivity
+import dev.goodwy.rphone.controller.CallNotificationManager
+import dev.goodwy.rphone.controller.util.MissedCallBadgeManager
 import dev.goodwy.rphone.view.components.BottomBar
 import dev.goodwy.rphone.liquidglass.LocalLiquidGlassBackdrop
 import dev.goodwy.rphone.liquidglass.backdrops.rememberLayerBackdrop
@@ -689,6 +691,7 @@ class MainActivity : FragmentActivity() {
         if (AppLockManager.isLocked(prefs)) {
             isAppLocked = true
         }
+        MissedCallBadgeManager.syncBadgeAsync(applicationContext)
     }
 
     override fun onStop() {
@@ -715,11 +718,13 @@ class MainActivity : FragmentActivity() {
         when (target) {
             is NavigationTarget.Recents -> {
                 try {
+                    GlobalContext.getOrNull()?.getOrNull<CallNotificationManager>()?.clearAllMissedCallNotifications(this)
                     val telecomManager = getSystemService(Context.TELECOM_SERVICE) as? android.telecom.TelecomManager
                     telecomManager?.cancelMissedCallsNotification()
                 } catch (e: Exception) {
                     e.printStackTrace()
                 }
+                MissedCallBadgeManager.markMissedCallsAsReadAsync(applicationContext)
                 navController.navigate(RecentScreenDestination.route) {
                     popUpTo(navController.graph.findStartDestination().id) {
                         saveState = true

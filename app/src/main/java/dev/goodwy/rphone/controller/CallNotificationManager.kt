@@ -23,6 +23,7 @@ import kotlinx.coroutines.withContext
 import android.net.Uri
 import dev.goodwy.rphone.MainActivity
 import dev.goodwy.rphone.R
+import dev.goodwy.rphone.controller.util.MissedCallBadgeManager
 import dev.goodwy.rphone.controller.util.PreferenceManager
 import dev.goodwy.rphone.view.screen.BiometricCallActivity
 
@@ -44,13 +45,21 @@ class CallNotificationManager(
     private val createdChannels = mutableSetOf<String>()
 
     fun clearAllMissedCallNotifications(context: Context) {
-        val notificationManager = context.getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        // We delete all the IDs that we have saved
+        val nm = context.getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        // Delete all saved IDs
         activeMissedCallIds.forEach { id ->
-            notificationManager.cancel(id)
+            nm.cancel(id)
         }
-        // We’re clearing the list so we don’t delete them again
         activeMissedCallIds.clear()
+        // Also cancel any missed call notifications that survived across process restarts
+        try {
+            nm.activeNotifications?.forEach { sbn ->
+                if (sbn.notification.channelId == MISSED_CHANNEL_ID) {
+                    nm.cancel(sbn.tag, sbn.id)
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -210,8 +219,10 @@ class CallNotificationManager(
             }
         }
 
+        val safeContactName = contactName.ifBlank { context.getString(R.string.label_unknown_number) }
+
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val personBuilder = Person.Builder().setName(contactName).setImportant(true)
+            val personBuilder = Person.Builder().setName(safeContactName).setImportant(true)
             if (contactPhoto != null) {
                 personBuilder.setIcon(Icon.createWithBitmap(contactPhoto))
             }
@@ -220,7 +231,7 @@ class CallNotificationManager(
             val notificationColor = ContextCompat.getColor(context, R.color.notification_color)
             val builder = Notification.Builder(context, channelId)
                 .setSmallIcon(R.drawable.ic_phone)
-                .setContentTitle(contactName)
+                .setContentTitle(safeContactName)
                 .setContentText(contentText)
                 .setCategory(Notification.CATEGORY_CALL)
                 .setContentIntent(fullScreenPendingIntent)
@@ -276,7 +287,7 @@ class CallNotificationManager(
             builder.build()
         } else {
             val personBuilder = androidx.core.app.Person.Builder()
-                .setName(contactName)
+                .setName(safeContactName)
                 .setImportant(true)
             if (contactPhoto != null) {
                 personBuilder.setIcon(IconCompat.createWithBitmap(contactPhoto))
@@ -285,7 +296,7 @@ class CallNotificationManager(
 
             val builder = NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(R.drawable.ic_phone)
-                .setContentTitle(contactName)
+                .setContentTitle(safeContactName)
                 .setContentText(contentText)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
@@ -400,8 +411,35 @@ class CallNotificationManager(
     suspend fun showMissedCallNotification(
         call: Call,
         contactName: String,
-        photoUri: String?
+        photoUri: String?,
+        missedCountForNumber: Int = 1,
+        totalMissedCount: Int = missedCountForNumber,
+        silentUpdate: Boolean = false
     ) {
+        val number = call.details?.handle?.schemeSpecificPart?.let { Uri.decode(it) } ?: ""
+        showMissedCallNotification(
+            number = number,
+            contactName = contactName,
+            photoUri = photoUri,
+            missedCountForNumber = missedCountForNumber,
+            totalMissedCount = totalMissedCount,
+            silentUpdate = silentUpdate
+        )
+    }
+
+    suspend fun showMissedCallNotification(
+        number: String,
+        contactName: String,
+        photoUri: String?,
+        missedCountForNumber: Int = 1,
+        totalMissedCount: Int = missedCountForNumber,
+        silentUpdate: Boolean = false
+    ) {
+        val badgeEnabled = preferenceManager.isMissedCallIconBadgeEnabled()
+        MissedCallBadgeManager.applyLauncherBadge(context, if (badgeEnabled) totalMissedCount else 0)
+
+        if (!preferenceManager.isMissedCallNotificationsEnabled()) return
+
         val channel = NotificationChannel(
             MISSED_CHANNEL_ID,
             context.getString(R.string.notif_channel_missed_calls),
@@ -413,11 +451,12 @@ class CallNotificationManager(
         }
         notificationManager.createNotificationChannel(channel)
 
-        val handle = call.details.handle
-        val number = handle?.schemeSpecificPart ?: ""
-
+        val safeContactName = contactName.ifBlank {
+            number.ifBlank { context.getString(R.string.label_unknown_number) }
+        }
         val contactPhoto = getContactBitmap(photoUri)
-        val notificationId = number.hashCode()
+        val rawHash = (number.ifBlank { "unknown" }).hashCode()
+        val notificationId = if (rawHash == NOTIFICATION_ID || rawHash == 0) 10001 else rawHash
         activeMissedCallIds.add(notificationId)
 
         val intent = Intent(context, MainActivity::class.java).apply {
@@ -426,30 +465,8 @@ class CallNotificationManager(
         }
         val pendingIntent = PendingIntent.getActivity(context, 10, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-        val callActionIntent = Intent(context, NotificationActivity::class.java).apply {
-            action = NotificationActivity.ACTION_CALL
-            putExtra(NotificationActivity.EXTRA_NUMBER, number)
-        }
-        val callPendingIntent = PendingIntent.getActivity(
-            context,
-            notificationId,
-            callActionIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val smsActionIntent = Intent(context, NotificationActivity::class.java).apply {
-            action = NotificationActivity.ACTION_SMS
-            putExtra(NotificationActivity.EXTRA_NUMBER, number)
-        }
-        val smsPendingIntent = PendingIntent.getActivity(
-            context,
-            notificationId + 1,
-            smsActionIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
         val personBuilder = androidx.core.app.Person.Builder()
-            .setName(contactName)
+            .setName(safeContactName)
             .setImportant(true)
 
         if (contactPhoto != null) {
@@ -457,23 +474,30 @@ class CallNotificationManager(
         }
         val person = personBuilder.build()
 
-        val builder = NotificationCompat.Builder(context,
-            MISSED_CHANNEL_ID
-        )
+        val messageText = if (missedCountForNumber > 1) {
+            "${context.getString(R.string.notif_missed_call_title)} ($missedCountForNumber)"
+        } else {
+            context.getString(R.string.notif_missed_call_title)
+        }
+
+        val effectiveNumberCount = if (badgeEnabled) missedCountForNumber.coerceAtLeast(1) else 0
+        val builder = NotificationCompat.Builder(context, MISSED_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_phone_missed)
-//            .setContentTitle(getString(R.string.notif_missed_call_title))
-//            .setContentText(missedCallText)
-//            .setLargeIcon(contactPhoto)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
+            .setOnlyAlertOnce(silentUpdate)
+            .setNumber(effectiveNumberCount)
+            .setBadgeIconType(
+                if (badgeEnabled) NotificationCompat.BADGE_ICON_SMALL else NotificationCompat.BADGE_ICON_NONE
+            )
             .setColor(ContextCompat.getColor(context, R.color.notification_color))
             .setStyle(
                 NotificationCompat.MessagingStyle(person)
                     .addMessage(
                         NotificationCompat.MessagingStyle.Message(
-                            context.getString(R.string.notif_missed_call_title),
+                            messageText,
                             System.currentTimeMillis(),
                             person
                         )
@@ -481,21 +505,48 @@ class CallNotificationManager(
                     .setGroupConversation(false)
             )
             .setColorized(false)
-            .addAction(
+
+        if (number.isNotBlank()) {
+            val callActionIntent = Intent(context, NotificationActivity::class.java).apply {
+                action = NotificationActivity.ACTION_CALL
+                putExtra(NotificationActivity.EXTRA_NUMBER, number)
+            }
+            val callPendingIntent = PendingIntent.getActivity(
+                context,
+                notificationId,
+                callActionIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val smsActionIntent = Intent(context, NotificationActivity::class.java).apply {
+                action = NotificationActivity.ACTION_SMS
+                putExtra(NotificationActivity.EXTRA_NUMBER, number)
+            }
+            val smsPendingIntent = PendingIntent.getActivity(
+                context,
+                notificationId + 1,
+                smsActionIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            builder.addAction(
                 NotificationCompat.Action.Builder(
                     R.drawable.ic_widget_call,
                     context.getString(R.string.notif_call_back),
                     callPendingIntent
                 ).build()
             )
-            .addAction(
+            builder.addAction(
                 NotificationCompat.Action.Builder(
                     R.drawable.ic_message_filled,
                     context.getString(R.string.message),
                     smsPendingIntent
                 ).build()
             )
+        }
 
-        notificationManager.notify(notificationId, builder.build())
+        val notification = builder.build()
+        MissedCallBadgeManager.applyNotificationBadgeExtras(notification, effectiveNumberCount)
+        notificationManager.notify(notificationId, notification)
     }
 }

@@ -52,17 +52,28 @@ class ContactsRepository(
     private val contentResolver: ContentResolver = context.contentResolver
 //    private val preferenceManager = PreferenceManager(context)
 
+    private fun isUserUnlocked(): Boolean {
+        return try {
+            context.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked ?: true
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     override suspend fun getContacts(includePrivate: Boolean, includeHidden: Boolean): List<Contact> = withContext(Dispatchers.IO) {
         val contactsMap = mutableMapOf<String, Contact>()
         val rawContactsMap = mutableMapOf<String, MutableList<String>>()
         val accountMap = mutableMapOf<String, Pair<String?, String?>>()
 
-        if (includePrivate) {
-            privateContactDao.getAll().forEach {
-                val contact = it.toContact()
-                if (!contact.isHidden || includeHidden) {
-                    contactsMap[contact.id] = contact
+        if (includePrivate && isUserUnlocked()) {
+            try {
+                privateContactDao.getAll().forEach {
+                    val contact = it.toContact()
+                    if (!contact.isHidden || includeHidden) {
+                        contactsMap[contact.id] = contact
+                    }
                 }
+            } catch (_: Exception) {
             }
         }
 
@@ -232,12 +243,15 @@ class ContactsRepository(
         val contactsMap = mutableMapOf<String, Contact>()
         val rawContactsMap = mutableMapOf<String, MutableList<String>>()
 
-        if (includePrivate) {
-            privateContactDao.getAll().forEach {
-                val contact = it.toContact()
-                if (!contact.isHidden || includeHidden) {
-                    contactsMap[contact.id] = contact
+        if (includePrivate && isUserUnlocked()) {
+            try {
+                privateContactDao.getAll().forEach {
+                    val contact = it.toContact()
+                    if (!contact.isHidden || includeHidden) {
+                        contactsMap[contact.id] = contact
+                    }
                 }
+            } catch (_: Exception) {
             }
         }
 
@@ -447,8 +461,13 @@ class ContactsRepository(
 
     override suspend fun getContactById(contactId: String): Contact? = withContext(Dispatchers.IO) {
         if (contactId.startsWith("p")) {
+            if (!isUserUnlocked()) return@withContext null
             val id = contactId.substring(1).toLongOrNull() ?: return@withContext null
-            return@withContext privateContactDao.getById(id)?.toContact()
+            return@withContext try {
+                privateContactDao.getById(id)?.toContact()
+            } catch (_: Exception) {
+                null
+            }
         }
         val resolvedId = if (contactId.toLongOrNull() != null) {
             contactId
@@ -1263,10 +1282,15 @@ class ContactsRepository(
 //            )
 //        }
 
-        privateContactDao.getAll().forEach {
-            val contact = it.toContact()
-            if (contact.phoneNumbers.any { num -> areNumbersEqual(num, number) }) {
-                return@withContext contact
+        if (isUserUnlocked()) {
+            try {
+                privateContactDao.getAll().forEach {
+                    val contact = it.toContact()
+                    if (contact.phoneNumbers.any { num -> areNumbersEqual(num, number) }) {
+                        return@withContext contact
+                    }
+                }
+            } catch (_: Exception) {
             }
         }
 
@@ -1282,7 +1306,7 @@ class ContactsRepository(
                     contactId = if (idIdx != -1) cursor.getString(idIdx) else null
                 }
             }
-        } catch (e: SecurityException) {
+        } catch (e: Exception) {
             e.printStackTrace()
         }
 

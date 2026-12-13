@@ -27,7 +27,9 @@ import android.telecom.TelecomManager
 import androidx.annotation.RequiresApi
 import android.widget.Toast
 import dev.goodwy.rphone.R
+import dev.goodwy.rphone.controller.util.MissedCallBadgeManager
 import dev.goodwy.rphone.controller.util.PreferenceManager
+import dev.goodwy.rphone.controller.util.areNumbersEqual
 import dev.goodwy.rphone.controller.util.bluetooth.BluetoothCallAudioHelper
 import dev.goodwy.rphone.controller.util.isAlreadyDefaultDialer
 import dev.goodwy.rphone.controller.util.isRemoteCallWaiting
@@ -75,6 +77,8 @@ class CallService : InCallService() {
     private val blockCheckCalls = mutableSetOf<Call>()
     // Blocked calls handled with the "silent" method: they keep ringing silently but must stay hidden
     private val silentBlockedCalls = mutableSetOf<Call>()
+    // Calls observed as incoming (even if callDirection later reports UNKNOWN)
+    private val knownIncomingCalls = mutableSetOf<Call>()
     // Last known Wi-Fi calling state per call, to detect Wi-Fi <-> mobile handovers
     private val wifiCallState = mutableMapOf<Call, Boolean>()
 
@@ -184,6 +188,9 @@ class CallService : InCallService() {
 
         override fun onStateChanged(call: Call, state: Int) {
             super.onStateChanged(call, state)
+            if (isIncomingCall(call)) {
+                knownIncomingCalls.add(call)
+            }
 
             // A screened incoming call has finished audio processing
             if (call in awaitingRingCalls && state != Call.STATE_NEW && state != Call.STATE_AUDIO_PROCESSING) {
@@ -255,8 +262,8 @@ class CallService : InCallService() {
 
         // Need to create a Receiver (android.telecom.action.SHOW_MISSED_CALLS_NOTIFICATION) to prevent the system notification from being duplicated
         val wasNeverConnected = call.details.connectTimeMillis == 0L
-        val isIncoming = call.details.callDirection == Call.Details.DIRECTION_INCOMING
-        val isOutgoing = call.details.callDirection == Call.Details.DIRECTION_OUTGOING
+        val isIncoming = call in knownIncomingCalls || isIncomingCall(call)
+        val isOutgoing = call.details.callDirection == Call.Details.DIRECTION_OUTGOING && !isIncoming
 
         if (isOutgoing && wasNeverConnected) {
             val failMessage = when {
@@ -283,26 +290,50 @@ class CallService : InCallService() {
             }
         }
 
-        // REJECTED is excluded on purpose: the user declined the call, so it isn't "missed"
-        if (isIncoming && wasNeverConnected && (cause?.code == DisconnectCause.MISSED || cause?.code == DisconnectCause.REMOTE)) {
-            serviceScope.launch {
-                val isBlocked = isNumberBlocked(number)
+        val isMissedCause = cause?.code == DisconnectCause.MISSED ||
+            cause?.code == DisconnectCause.REMOTE ||
+            cause?.code == DisconnectCause.CANCELED
+        // REJECTED / LOCAL / ANSWERED_ELSEWHERE are excluded: the user declined or answered elsewhere
+        if (isIncoming && wasNeverConnected && isMissedCause) {
+            val appContext = applicationContext
+            MissedCallBadgeManager.ioScope.launch {
+                val isBlocked = (withTimeoutOrNull(800L) { isNumberBlocked(number) } ?: false) ||
+                    (call in silentBlockedCalls)
                 val showBlocked = preferenceManager.getInt(PreferenceManager.KEY_BLOCK_LOG_VISIBILITY, 0) == 1
                 if (!isBlocked || showBlocked) {
-//                    val contactName = getContactNameFromCache(number)
-//                    val photoUri = getContactPhotoFromCache(number)
-//                    notificationManager.showMissedCallNotification(call, contactName, photoUri)
-
-                    val cachedMeta = callStateManager.getMetadata(number)
-                    val metadata = cachedMeta ?: withTimeoutOrNull(1000L.milliseconds) {
-                        callStateManager.onNewCallReceived(number, null)
-                        callStateManager.callerMetadataMap.first { map ->
-                            map.containsKey(number)
-                        }[number]
-                    }
-                    val contactName = metadata?.name?.takeIf { it.isNotEmpty() } ?: number
+                    val cachedMeta = if (number.isNotBlank()) callStateManager.getMetadata(number) else null
+                    val metadata = cachedMeta ?: if (number.isNotBlank()) {
+                        withTimeoutOrNull(1000L.milliseconds) {
+                            callStateManager.onNewCallReceived(number, null)
+                            callStateManager.callerMetadataMap.first { map ->
+                                map.containsKey(number)
+                            }[number]
+                        }
+                    } else null
+                    val contactName = metadata?.name?.takeIf { it.isNotBlank() }
+                        ?: number.ifBlank { appContext.getString(R.string.label_unknown_number) }
                     val photoUri = metadata?.photoUri
-                    notificationManager.showMissedCallNotification(call, contactName, photoUri)
+
+                    MissedCallBadgeManager.markRecentlyNotified(number)
+                    val unreadCalls = MissedCallBadgeManager.getUnreadMissedCalls(appContext)
+                    val countForNumber = if (number.isBlank()) {
+                        1
+                    } else {
+                        unreadCalls.count { areNumbersEqual(it.number, number) || it.number == number }.coerceAtLeast(1)
+                    }
+                    val totalCount = maxOf(unreadCalls.size, countForNumber)
+
+                    notificationManager.showMissedCallNotification(
+                        number = number,
+                        contactName = contactName,
+                        photoUri = photoUri,
+                        missedCountForNumber = countForNumber,
+                        totalMissedCount = totalCount,
+                        silentUpdate = false
+                    )
+                    // Re-sync after Telecom finishes writing CallLog.Calls
+                    delay(700.milliseconds)
+                    MissedCallBadgeManager.syncBadge(appContext)
                 }
             }
         }
@@ -427,7 +458,7 @@ class CallService : InCallService() {
         return isLocked || isScreenOff
     }
 
-    private fun updateNotification(requestedCall: Call, forcedHigh: Boolean? = null) {
+    private fun updateNotification(requestedCall: Call, forcedHigh: Boolean? = null, fallbackDelayMs: Long = 0L) {
         if (!isAlreadyDefaultDialer(this)) return
         // Never show a notification for a hidden call; fall back to the visible current call if any
         val call = if (!isSuppressed(requestedCall)) requestedCall else {
@@ -447,6 +478,13 @@ class CallService : InCallService() {
 
         notificationUpdateJob?.cancel()
         notificationUpdateJob = serviceScope.launch {
+            if (fallbackDelayMs > 0L) {
+                delay(fallbackDelayMs.milliseconds)
+                if (!isActive || call.state == Call.STATE_DISCONNECTED) return@launch
+                if (callRepository.isActivityVisible.value || CallActivity.isInForeground.value) {
+                    return@launch
+                }
+            }
             val handle = call.details.handle
             val number = handle?.schemeSpecificPart ?: ""
             val contactName = getContactNameFromCache(number)
@@ -572,6 +610,9 @@ class CallService : InCallService() {
         // Use the call direction, not only STATE_RINGING: screened calls arrive as
         // STATE_NEW / STATE_AUDIO_PROCESSING / STATE_SIMULATED_RINGING.
         val isIncoming = isIncomingCall(call)
+        if (isIncoming) {
+            knownIncomingCalls.add(call)
+        }
 
         // ── USSD / MMI outgoing calls ────────────────────────────────────────
         if (!isIncoming && isUssdNumber(number)) return
@@ -639,7 +680,7 @@ class CallService : InCallService() {
         updateCallState()
 
         serviceScope.launch {
-            val blocked = isNumberBlocked(number)
+            val blocked = withTimeoutOrNull(800L) { isNumberBlocked(number) } ?: false
             blockCheckCalls.remove(call)
 
             if (blocked) {
@@ -661,8 +702,21 @@ class CallService : InCallService() {
             val canAlert = notificationManager.canShowIncomingCallNotification() && canUseFullScreenIntent
             val shouldShowActivity = !CallActivity.userDismissedCallScreen && (fullscreenCalls || wasLocked || isLockedNow || !canAlert)
 
+            val userUnlocked = try {
+                getSystemService(android.os.UserManager::class.java)?.isUserUnlocked ?: true
+            } catch (_: Exception) {
+                true
+            }
+
             if (shouldShowActivity) {
                 showCallActivity()
+                // In Direct Boot (BFU) or when OS blocks background activity launch,
+                // post foreground CallStyle notification with fullScreenIntent immediately/fast.
+                updateNotification(
+                    call,
+                    forcedHigh = if (!userUnlocked) true else null,
+                    fallbackDelayMs = if (!userUnlocked) 0L else 150L
+                )
             } else {
                 updateNotification(call)
             }
@@ -678,6 +732,7 @@ class CallService : InCallService() {
         awaitingRingCalls.remove(call)
         blockCheckCalls.remove(call)
         silentBlockedCalls.remove(call)
+        knownIncomingCalls.remove(call)
         wifiCallState.remove(call)
 
         // If the call being deleted is the same one for which a floating window was launched,

@@ -297,11 +297,12 @@ fun Rill4Theme(
 
     val customFontFamily: FontFamily = remember(customFontPath, settingsState) {
         if (customFontPath != null) {
-            val file = File(customFontPath)
-            if (file.exists()) {
-                try { FontFamily(Typeface.createFromFile(file)) }
-                catch (e: Exception) { FontFamily.Default }
-            } else FontFamily.Default
+            try {
+                val file = File(customFontPath)
+                if (file.exists()) FontFamily(Typeface.createFromFile(file)) else FontFamily.Default
+            } catch (e: Exception) {
+                FontFamily.Default
+            }
         } else FontFamily.Default
     }
 

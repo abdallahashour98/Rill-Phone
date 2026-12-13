@@ -671,6 +671,9 @@ class CallActivity : FragmentActivity() { //ComponentActivity()
             return
         }
 
+        isInForeground.value = false
+        callViewModel.setIsActivityVisible(false)
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(false)
             setTurnScreenOn(false)
@@ -744,9 +747,7 @@ class CallActivity : FragmentActivity() { //ComponentActivity()
     override fun onStop() {
         super.onStop()
         isInForeground.value = false
-        if (proximityWakeLock?.isHeld != true) {
-            callViewModel.setIsActivityVisible(false)
-        }
+        callViewModel.setIsActivityVisible(false)
     }
 
     private fun acquireProximityLock() {

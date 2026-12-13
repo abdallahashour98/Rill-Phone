@@ -15,7 +15,10 @@ enum class CallLogFilter(val stringRes: Int) {
         fun filter(logs: List<CallLogEntry>, type: CallLogFilter): List<List<CallLogEntry>> {
             val filteredList = when (type) {
                 All -> logs
-                Missed -> logs.filter { it.type == android.provider.CallLog.Calls.MISSED_TYPE }
+                Missed -> logs.filter {
+                    it.type == android.provider.CallLog.Calls.MISSED_TYPE ||
+                        android.provider.CallLog.Calls.MISSED_TYPE in it.types
+                }
                 Contacts -> logs.filter { it.contactId != null }
                 Incoming -> logs.filter { it.type == android.provider.CallLog.Calls.INCOMING_TYPE }
                 Outgoing -> logs.filter { it.type == android.provider.CallLog.Calls.OUTGOING_TYPE }

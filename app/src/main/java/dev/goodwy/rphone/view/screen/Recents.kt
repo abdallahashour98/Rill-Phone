@@ -92,6 +92,7 @@ import com.ramcosta.composedestinations.generated.destinations.SettingsScreenDes
 import dev.goodwy.rphone.controller.CallNotificationManager
 import dev.goodwy.rphone.controller.util.BlockedNumbersManager
 import dev.goodwy.rphone.controller.util.ContactUtils.getPhoneNumber
+import dev.goodwy.rphone.controller.util.MissedCallBadgeManager
 import dev.goodwy.rphone.controller.util.hasDualSim
 import dev.goodwy.rphone.view.theme.RillShapeDefaults
 import dev.goodwy.rphone.view.theme.customColors
@@ -116,6 +117,7 @@ fun RecentScreen(navController: NavController, navigator: DestinationsNavigator)
 
     val notificationManager = koinInject<CallNotificationManager>()
     val prefs = koinInject<PreferenceManager>()
+    val callLogViewModel: CallLogViewModel? = if (isGranted) koinActivityViewModel() else null
     val pillNav = remember { prefs.getBoolean(PreferenceManager.KEY_PILL_NAV, false) }
     val favoritesEnabled = prefs.getBoolean(PreferenceManager.KEY_TAB_SHOW_FAVORITES, false)
     val contactsEnabled = prefs.getBoolean(PreferenceManager.KEY_TAB_SHOW_CONTACTS, true)
@@ -148,7 +150,7 @@ fun RecentScreen(navController: NavController, navigator: DestinationsNavigator)
 //    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, isGranted, callLogViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 // It triggers when the window is first opened, when it is restored from minimised state,
@@ -158,7 +160,11 @@ fun RecentScreen(navController: NavController, navigator: DestinationsNavigator)
                     showDialpad = true
                 }
 
+                if (isGranted) {
+                    callLogViewModel?.refreshLogs()
+                }
                 notificationManager.clearAllMissedCallNotifications(context)
+                MissedCallBadgeManager.markMissedCallsAsReadAsync(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -588,6 +594,9 @@ fun CallLogFullContent(
 
     if (isGranted) {
         val viewModel: CallLogViewModel = koinActivityViewModel()
+        LaunchedEffect(isGranted) {
+            viewModel.refreshLogs()
+        }
         val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
         val logs by viewModel.allCallLogs.collectAsStateWithLifecycle()
         val filteredLogs by viewModel.filteredLogs.collectAsStateWithLifecycle()

@@ -58,10 +58,15 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothAudio
+import androidx.compose.material.icons.automirrored.rounded.PhoneMissed
 import androidx.compose.material.icons.rounded.LayersClear
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.ViewAgenda
 import androidx.compose.material.icons.rounded.VisibilityOff
 import com.ramcosta.composedestinations.generated.destinations.CallerAliasScreenDestination
 import com.ramcosta.composedestinations.generated.destinations.QuickResponsesScreenDestination
+import dev.goodwy.rphone.controller.CallNotificationManager
+import dev.goodwy.rphone.controller.util.MissedCallBadgeManager
 import dev.goodwy.rphone.controller.util.bluetooth.BluetoothCallAudioHelper
 import dev.goodwy.rphone.controller.util.root.RootUtils
 import dev.goodwy.rphone.view.components.RillSelectListItem
@@ -129,6 +134,16 @@ fun CallSettingScreen(navigator: DestinationsNavigator) {
     var blockCallOverlays by remember {
         mutableStateOf(prefs.getBoolean(PreferenceManager.KEY_BLOCK_CALL_OVERLAYS, true))
     }
+    var missedCallNotifications by remember {
+        mutableStateOf(prefs.isMissedCallNotificationsEnabled())
+    }
+    var missedCallIconBadge by remember {
+        mutableStateOf(prefs.isMissedCallIconBadgeEnabled())
+    }
+    var callLogGrouping by remember {
+        mutableStateOf(prefs.isCallLogGroupingEnabled())
+    }
+    val callNotificationManager = koinInject<CallNotificationManager>()
 
     LaunchedEffect(Unit) {
         ShizukuManager.ensureInitialized()
@@ -357,6 +372,61 @@ fun CallSettingScreen(navigator: DestinationsNavigator) {
 //                                    prefs.setBoolean(PreferenceManager.KEY_AUTO_SPEAKER, it)
 //                                }
 //                            )
+                        }
+                    }
+                }
+            }
+
+            // ── Missed Calls & Recents ────────────────────────────────────────
+            item {
+                RillAnimatedSection(delayMs = 90L) {
+                    Column {
+                        SettingsSectionLabel(stringResource(R.string.missed_calls_and_logs))
+                        RillExpressiveCard {
+                            RillSwitchListItem(
+                                headline = stringResource(R.string.missed_call_notifications_title),
+                                supporting = stringResource(R.string.missed_call_notifications_subtitle),
+                                leadingIcon = Icons.Rounded.NotificationsActive,
+                                iconContainerColor = MaterialTheme.colorScheme.customColors.colorDarkRed,
+                                iconBgContainerColor = MaterialTheme.colorScheme.customColors.colorRed,
+                                checked = missedCallNotifications,
+                                onCheckedChange = {
+                                    missedCallNotifications = it
+                                    prefs.setMissedCallNotificationsEnabled(it)
+                                    if (!it) {
+                                        callNotificationManager.clearAllMissedCallNotifications(context)
+                                    }
+                                }
+                            )
+                            RillSwitchListItem(
+                                headline = stringResource(R.string.missed_call_icon_badge_title),
+                                supporting = stringResource(R.string.missed_call_icon_badge_subtitle),
+                                leadingIcon = Icons.AutoMirrored.Rounded.PhoneMissed,
+                                iconContainerColor = MaterialTheme.colorScheme.customColors.colorDarkOrange,
+                                iconBgContainerColor = MaterialTheme.colorScheme.customColors.colorOrange,
+                                checked = missedCallIconBadge,
+                                onCheckedChange = {
+                                    missedCallIconBadge = it
+                                    prefs.setMissedCallIconBadgeEnabled(it)
+                                    if (!it) {
+                                        MissedCallBadgeManager.applyLauncherBadge(context, 0)
+                                    } else {
+                                        MissedCallBadgeManager.syncBadgeAsync(context)
+                                    }
+                                }
+                            )
+                            RillSwitchListItem(
+                                headline = stringResource(R.string.call_log_grouping_title),
+                                supporting = stringResource(R.string.call_log_grouping_subtitle),
+                                leadingIcon = Icons.Rounded.ViewAgenda,
+                                iconContainerColor = MaterialTheme.colorScheme.customColors.colorDarkBlue,
+                                iconBgContainerColor = MaterialTheme.colorScheme.customColors.colorBlue,
+                                checked = callLogGrouping,
+                                onCheckedChange = {
+                                    callLogGrouping = it
+                                    prefs.setCallLogGroupingEnabled(it)
+                                }
+                            )
                         }
                     }
                 }

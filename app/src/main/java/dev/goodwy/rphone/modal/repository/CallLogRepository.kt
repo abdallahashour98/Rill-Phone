@@ -36,6 +36,11 @@ class CallLogRepository(
     private val CONTACT_MAP_TTL = 600_000L // 10 minutes
     private val contactMapMutex = Mutex()
 
+    override fun invalidateContactCache() {
+        cachedContactMap = null
+        lastContactMapUpdate = 0L
+    }
+
     override suspend fun getCallLogs(): List<CallLogEntry> = withContext(Dispatchers.IO) {
         val callLogs = mutableListOf<CallLogEntry>()
 
@@ -83,7 +88,7 @@ class CallLogRepository(
                 baseProjection.toTypedArray(),
                 null,
                 null,
-                "${CallLog.Calls.DATE} DESC LIMIT 500"
+                "${CallLog.Calls.DATE} DESC"
             )
 
             cursor?.use { parseCursor(it, callLogs, contactMap) }
@@ -101,7 +106,7 @@ class CallLogRepository(
                     safeProjection,
                     null,
                     null,
-                    "${CallLog.Calls.DATE} DESC LIMIT 500"
+                    "${CallLog.Calls.DATE} DESC"
                 )
                 cursor?.use { parseCursor(it, callLogs, contactMap) }
             } catch (e2: Exception) {
@@ -156,8 +161,11 @@ class CallLogRepository(
         val unknownLabel = context.getString(R.string.label_unknown)
 
         val displayOrder = preferenceManager.getInt(PreferenceManager.KEY_CONTACT_DISPLAY_ORDER, 0)
+        val groupConsecutiveCalls = preferenceManager.isCallLogGroupingEnabled()
+        var rowCount = 0
 
-        while (cursor.moveToNext()) {
+        while (rowCount < 500 && cursor.moveToNext()) {
+            rowCount++
             val callId = cursor.getLong(idIdx)
             val number = cursor.getString(numberIdx) ?: unknownLabel
             val type = cursor.getInt(typeIdx)
@@ -214,7 +222,9 @@ class CallLogRepository(
             }
 
             val lastEntry = tempLogs.lastOrNull()
-            if (lastEntry != null && lastEntry.number == number) {
+            val sameMissedBucket = lastEntry != null &&
+                (lastEntry.type == CallLog.Calls.MISSED_TYPE) == (type == CallLog.Calls.MISSED_TYPE)
+            if (groupConsecutiveCalls && lastEntry != null && sameMissedBucket && lastEntry.number == number) {
                 tempLogs[tempLogs.size - 1] = lastEntry.copy(
                     types = lastEntry.types + type,
                     ids = lastEntry.ids + callId

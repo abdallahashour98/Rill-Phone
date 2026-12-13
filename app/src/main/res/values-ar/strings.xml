@@ -926,4 +926,11 @@
     <string name="language_subtitle">اختيار لغة عرض التطبيق</string>
     <string name="language_system_default">افتراضي النظام</string>
     <string name="select_language">اختيار اللغة</string>
+    <string name="missed_calls_and_logs">المكالمات الفائتة والسجل</string>
+    <string name="missed_call_notifications_title">إشعارات المكالمات الفائتة</string>
+    <string name="missed_call_notifications_subtitle">إظهار إشعار عند فوات أي مكالمة واردة</string>
+    <string name="missed_call_icon_badge_title">عداد المكالمات الفائتة على الأيقونة</string>
+    <string name="missed_call_icon_badge_subtitle">عرض عدد المكالمات الفائتة غير المقروءة على أيقونة التطبيق</string>
+    <string name="call_log_grouping_title">تجميع المكالمات المتكررة</string>
+    <string name="call_log_grouping_subtitle">دمج المكالمات المتتالية لنفس الرقم مع إبقاء المكالمات الفائتة ظاهرة</string>
 </resources>

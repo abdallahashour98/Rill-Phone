@@ -921,4 +921,11 @@
     <string name="language_subtitle">Choose the app display language</string>
     <string name="language_system_default">System default</string>
     <string name="select_language">Select Language</string>
+    <string name="missed_calls_and_logs">Missed Calls &amp; Recents</string>
+    <string name="missed_call_notifications_title">Missed Call Notifications</string>
+    <string name="missed_call_notifications_subtitle">Show a notification when an incoming call is missed</string>
+    <string name="missed_call_icon_badge_title">App Icon Missed Call Badge</string>
+    <string name="missed_call_icon_badge_subtitle">Show unread missed calls count on the app icon</string>
+    <string name="call_log_grouping_title">Group Consecutive Calls</string>
+    <string name="call_log_grouping_subtitle">Combine repeated calls from the same number while keeping missed calls visible</string>
 </resources>

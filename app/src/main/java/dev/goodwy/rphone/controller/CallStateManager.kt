@@ -41,6 +41,16 @@ class CallStateManager(private val getCallerNameUseCase: GetCallerNameUseCase) {
     
     fun getMetadata(number: String): CallerMetadata? = _callerMetadataMap.value[number]
 
+    /**
+     * Drops cached caller entries that fell back to the raw number (or non-local lookup)
+     * so they are re-resolved once Credential-Encrypted storage unlocks after reboot.
+     */
+    fun invalidateUnresolved() {
+        _callerMetadataMap.update { current ->
+            current.filterValues { meta -> meta.isLocalContact }
+        }
+    }
+
     fun onCallEnded(number: String? = null) {
         // Keep metadata retained in the bounded cache (MAX_ENTRIES = 50)
         // so that CallActivity disconnect animations and missed call notifications

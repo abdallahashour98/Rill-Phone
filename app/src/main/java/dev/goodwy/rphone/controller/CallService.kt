@@ -94,10 +94,22 @@ class CallService : InCallService() {
     private fun numberOf(call: Call): String =
         call.details?.handle?.schemeSpecificPart?.let { Uri.decode(it) } ?: ""
 
-    // BroadcastReceiver for monitoring when the screen is locked or turned off
+    // BroadcastReceiver for monitoring when the screen is locked/unlocked or CE storage unlocks after reboot
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
+                Intent.ACTION_USER_UNLOCKED -> {
+                    dev.goodwy.rphone.controller.util.alias.CallerAliasManager.reload(context)
+                    callStateManager.invalidateUnresolved()
+                    callRepository.currentCallSession.value?.call?.let { currentCall ->
+                        val number = numberOf(currentCall)
+                        val cnam = if (currentCall.details?.callerDisplayNamePresentation == TelecomManager.PRESENTATION_ALLOWED) {
+                            currentCall.details?.callerDisplayName
+                        } else null
+                        callStateManager.onNewCallReceived(number, cnam)
+                        updateNotification(currentCall)
+                    }
+                }
                 Intent.ACTION_SCREEN_OFF,
                 Intent.ACTION_SCREEN_ON,
                 Intent.ACTION_USER_PRESENT -> {
@@ -111,13 +123,15 @@ class CallService : InCallService() {
 
     override fun onCreate() {
         super.onCreate()
+        dev.goodwy.rphone.controller.util.alias.CallerAliasManager.ensureInitialized(this)
         (callRepository as? CallRepositoryImpl)?.bindService(this)
 
-        // Register the receiver to track screen locks
+        // Register the receiver to track screen locks and first unlock after reboot
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT) // Screen Unlocked
+            addAction(Intent.ACTION_USER_UNLOCKED) // Direct Boot -> CE storage unlocked
         }
         registerReceiver(screenStateReceiver, filter)
 
@@ -390,6 +404,7 @@ class CallService : InCallService() {
 
     private fun getContactNameFromCache(number: String): String {
         if (number.isEmpty()) return getString(R.string.label_unknown_number)
+        dev.goodwy.rphone.controller.util.alias.CallerAliasManager.ensureInitialized(this)
         val alias = dev.goodwy.rphone.controller.util.alias.CallerAliasManager.getAliasForNumber(number)
         if (alias != null) return alias.aliasName
         val metadata = callStateManager.callerMetadataMap.value[number]
@@ -397,6 +412,7 @@ class CallService : InCallService() {
     }
 
     private fun getContactPhotoFromCache(number: String): String? {
+        dev.goodwy.rphone.controller.util.alias.CallerAliasManager.ensureInitialized(this)
         val alias = dev.goodwy.rphone.controller.util.alias.CallerAliasManager.getAliasForNumber(number)
         if (alias != null) return null
         val metadata = callStateManager.callerMetadataMap.value[number]
@@ -485,8 +501,7 @@ class CallService : InCallService() {
                     return@launch
                 }
             }
-            val handle = call.details.handle
-            val number = handle?.schemeSpecificPart ?: ""
+            val number = numberOf(call)
             val contactName = getContactNameFromCache(number)
             val photoUri = getContactPhotoFromCache(number)
 
@@ -737,7 +752,7 @@ class CallService : InCallService() {
 
         // If the call being deleted is the same one for which a floating window was launched,
         // we must clear the cache to allow it to be launched for the next call.
-        val number = call.details?.handle?.schemeSpecificPart ?: ""
+        val number = numberOf(call)
         val currentMetadata = lastFloatingCallMetadata
         if (currentMetadata != null && currentMetadata.second == number) {
             lastFloatingCallMetadata = null

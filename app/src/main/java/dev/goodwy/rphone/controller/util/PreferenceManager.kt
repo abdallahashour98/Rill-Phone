@@ -19,9 +19,16 @@ private fun getSharedDataStore(context: Context): DataStore<Preferences> {
         _sharedDataStore ?: run {
             val appContext = context.applicationContext
             val deviceContext = appContext.createDeviceProtectedStorageContext()
-            try {
-                deviceContext.moveSharedPreferencesFrom(appContext, "rill_prefs")
-            } catch (_: Exception) {}
+            val isUnlocked = try {
+                appContext.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked ?: true
+            } catch (_: Exception) {
+                true
+            }
+            if (isUnlocked) {
+                try {
+                    deviceContext.moveSharedPreferencesFrom(appContext, "rill_prefs")
+                } catch (_: Exception) {}
+            }
 
             PreferenceDataStoreFactory.create(
                 migrations = listOf(

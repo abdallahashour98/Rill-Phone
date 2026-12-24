@@ -236,7 +236,20 @@ class ContactsRepository(
             e.printStackTrace()
         }
 
-        return@withContext contactsMap.values.toList().sortedBy { it.displayName.lowercase() }
+        val result = contactsMap.values.toList().sortedBy { it.displayName.lowercase() }
+        if (isUserUnlocked() && includePrivate && result.isNotEmpty()) {
+            val hiddenPrivate = if (!includeHidden) {
+                try {
+                    privateContactDao.getAll().map { it.toContact() }.filter { it.isHidden }
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+            dev.goodwy.rphone.controller.util.DirectBootCallerCache.syncFromContacts(context, result, hiddenPrivate)
+        }
+        return@withContext result
     }
 
     override suspend fun getContactsFull(includePrivate: Boolean, includeHidden: Boolean): List<Contact> = withContext(Dispatchers.IO) {
@@ -432,9 +445,22 @@ class ContactsRepository(
             e.printStackTrace()
         }
 
-        return@withContext contactsMap.values.toList()
+        val result = contactsMap.values.toList()
 //            .filter { it.phoneNumbers.isNotEmpty() || it.emails.isNotEmpty() }
             .sortedBy { it.displayName.lowercase() }
+        if (isUserUnlocked() && includePrivate && result.isNotEmpty()) {
+            val hiddenPrivate = if (!includeHidden) {
+                try {
+                    privateContactDao.getAll().map { it.toContact() }.filter { it.isHidden }
+                } catch (_: Exception) {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+            dev.goodwy.rphone.controller.util.DirectBootCallerCache.syncFromContacts(context, result, hiddenPrivate)
+        }
+        return@withContext result
     }
 
     private fun resolveLookupKey(lookupKey: String): String? {
@@ -927,11 +953,16 @@ class ContactsRepository(
         if (contact.isPrivate) {
             return@withContext try {
                 val entity = PrivateContactEntity.fromContact(contact)
-                if (entity.localId != 0L) {
+                val savedId = if (entity.localId != 0L) {
                     privateContactDao.update(entity)
+                    entity.localId
                 } else {
                     privateContactDao.insert(entity)
                 }
+                dev.goodwy.rphone.controller.util.DirectBootCallerCache.upsertContact(
+                    context,
+                    contact.copy(id = "p$savedId", isPrivate = true)
+                )
                 true
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -1282,11 +1313,13 @@ class ContactsRepository(
 //            )
 //        }
 
-        if (isUserUnlocked()) {
+        val unlocked = isUserUnlocked()
+        if (unlocked) {
             try {
                 privateContactDao.getAll().forEach {
                     val contact = it.toContact()
                     if (contact.phoneNumbers.any { num -> areNumbersEqual(num, number) }) {
+                        dev.goodwy.rphone.controller.util.DirectBootCallerCache.upsertContact(context, contact)
                         return@withContext contact
                     }
                 }
@@ -1310,13 +1343,17 @@ class ContactsRepository(
             e.printStackTrace()
         }
 
-        if (contactId == null) return@withContext null
+        if (contactId == null) {
+            return@withContext if (!unlocked) {
+                dev.goodwy.rphone.controller.util.DirectBootCallerCache.lookupAsContact(context, number)
+            } else null
+        }
 
         // We retrieve the full contact information, including all fields
         val fullContact = getContactById(contactId!!)
 
         // Add the number you were looking for if it's not on the list
-        fullContact?.let {
+        val resolved = fullContact?.let {
             if (it.phoneNumbers.contains(number)) {
                 it
             } else {
@@ -1331,6 +1368,13 @@ class ContactsRepository(
                 )
             }
         }
+        if (resolved != null && unlocked) {
+            dev.goodwy.rphone.controller.util.DirectBootCallerCache.upsertContact(context, resolved)
+        }
+        if (resolved == null && !unlocked) {
+            return@withContext dev.goodwy.rphone.controller.util.DirectBootCallerCache.lookupAsContact(context, number)
+        }
+        resolved
     }
 
     override suspend fun findDuplicates(): List<List<Contact>> = withContext(Dispatchers.IO) {
@@ -1505,6 +1549,10 @@ class ContactsRepository(
 
         val privateContact = contact.copy(isPrivate = true)
         val localId = privateContactDao.insert(PrivateContactEntity.fromContact(privateContact))
+        dev.goodwy.rphone.controller.util.DirectBootCallerCache.upsertContact(
+            context,
+            privateContact.copy(id = "p$localId")
+        )
 
         deleteContactInternal(contactId, false)
 

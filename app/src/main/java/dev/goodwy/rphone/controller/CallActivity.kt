@@ -422,7 +422,7 @@ class CallActivity : FragmentActivity() { //ComponentActivity()
         val isConference = call.isConference()
 
         val number = remember(call, details) {
-            if (isConference) "" else details?.handle?.schemeSpecificPart.orEmpty()
+            if (isConference) "" else details?.handle?.schemeSpecificPart?.let { android.net.Uri.decode(it) }.orEmpty()
         }
 
         val cnam = remember(call.details?.callerDisplayName, call.details?.callerDisplayNamePresentation) {
@@ -436,7 +436,10 @@ class CallActivity : FragmentActivity() { //ComponentActivity()
         }
 
         val conference = stringResource(R.string.conference)
-        val initialAlias = remember(number) { dev.goodwy.rphone.controller.util.alias.CallerAliasManager.getAliasForNumber(number) }
+        val initialAlias = remember(number) {
+            dev.goodwy.rphone.controller.util.alias.CallerAliasManager.ensureInitialized(context)
+            dev.goodwy.rphone.controller.util.alias.CallerAliasManager.getAliasForNumber(number)
+        }
         var identity by remember(number, cnam, unknownLabel, initialAlias) {
             val base = if (isConference) {
                 CallIdentity("", conference, null, null, false)
@@ -482,6 +485,7 @@ class CallActivity : FragmentActivity() { //ComponentActivity()
 
         LaunchedEffect(number) {
             if (number.isNotEmpty()) {
+                dev.goodwy.rphone.controller.util.alias.CallerAliasManager.ensureInitialized(context)
                 val currentAlias = dev.goodwy.rphone.controller.util.alias.CallerAliasManager.getAliasForNumber(number)
                 if (currentAlias != null) {
                     identity = identity.copy(
@@ -494,7 +498,15 @@ class CallActivity : FragmentActivity() { //ComponentActivity()
                 }
                 callStateManager.callerMetadataMap.collect { map ->
                     val meta = map[number] ?: return@collect
-                    if (meta.name.isNotBlank() && meta.name != number) {
+                    val aliasNow = dev.goodwy.rphone.controller.util.alias.CallerAliasManager.getAliasForNumber(number)
+                    if (aliasNow != null) {
+                        identity = identity.copy(
+                            name = aliasNow.aliasName,
+                            number = if (aliasNow.hideNumber) "••••••••" else number,
+                            photoUri = null,
+                            isPrivate = true
+                        )
+                    } else if (meta.name.isNotBlank() && meta.name != number) {
                         identity = identity.copy(
                             name = meta.name,
                             photoUri = meta.photoUri ?: identity.photoUri,
@@ -508,6 +520,7 @@ class CallActivity : FragmentActivity() { //ComponentActivity()
         val displayOrder = preferenceManager.getInt(PreferenceManager.KEY_CONTACT_DISPLAY_ORDER, 0)
 
         LaunchedEffect(number, cnam, settingsState, displayOrder) {
+            dev.goodwy.rphone.controller.util.alias.CallerAliasManager.ensureInitialized(context)
             val currentAlias = dev.goodwy.rphone.controller.util.alias.CallerAliasManager.getAliasForNumber(number)
             val handle = number.ifEmpty { null }
 

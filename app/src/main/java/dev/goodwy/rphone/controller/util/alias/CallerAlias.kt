@@ -1,5 +1,6 @@
 package dev.goodwy.rphone.controller.util.alias
 
+import dev.goodwy.rphone.controller.util.normalizeDigits
 import org.json.JSONObject
 import java.util.UUID
 
@@ -14,7 +15,7 @@ data class CallerAlias(
 ) {
     companion object {
         fun cleanPhoneNumber(number: String): String =
-            number.filter { it.isDigit() }
+            number.normalizeDigits().filter { it.isDigit() }
 
         fun extractLast7(cleaned: String): String =
             if (cleaned.length >= 7) cleaned.takeLast(7) else cleaned

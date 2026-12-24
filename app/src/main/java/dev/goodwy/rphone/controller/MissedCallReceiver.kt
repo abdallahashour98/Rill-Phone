@@ -31,6 +31,7 @@ class MissedCallReceiver : BroadcastReceiver() {
                 }
 
                 val koin = GlobalContext.getOrNull()
+                dev.goodwy.rphone.controller.util.alias.CallerAliasManager.ensureInitialized(appContext)
                 val prefs = koin?.getOrNull<PreferenceManager>() ?: PreferenceManager(appContext)
                 val notificationManager = koin?.getOrNull<CallNotificationManager>()
                     ?: CallNotificationManager(appContext, prefs)

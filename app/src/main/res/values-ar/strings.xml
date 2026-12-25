@@ -123,6 +123,10 @@
     <string name="install">تثبيت</string>
     <string name="not_now">ليس الآن</string>
     <string name="downloading_update">جارٍ تنزيل التحديث</string>
+    <string name="connecting">جارٍ الاتصال…</string>
+    <string name="download_failed">فشل التنزيل</string>
+    <string name="download_failed_subtitle">حدث خطأ أثناء تنزيل التحديث. يرجى التحقق من اتصال الإنترنت والمحاولة مرة أخرى.</string>
+    <string name="open_in_browser">فتح في المتصفح</string>
     <string name="please_wait">يرجى الانتظار…</string>
     <string name="check_failed">فشل التحقق</string>
     <string name="check_failed_subtitle">تعذر التحقق من التحديثات. يرجى المحاولة مرة أخرى لاحقًا.</string>

@@ -9,11 +9,17 @@ import android.os.Environment
 import android.provider.Settings
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import dev.goodwy.rphone.BuildConfig
 import dev.goodwy.rphone.R
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import androidx.core.net.toUri
@@ -117,7 +123,146 @@ private const val APK_FILE_NAME = "RPhone_update.apk"
 /** App external downloads folder for APK updates. */
 fun getApkDestinationFile(context: Context): File {
     val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.cacheDir
+    if (!dir.exists()) {
+        dir.mkdirs()
+    }
     return File(dir, APK_FILE_NAME)
+}
+
+/** Temporary partial download file for atomic APK replacement. */
+fun getApkPartFile(context: Context): File {
+    val dest = getApkDestinationFile(context)
+    val parent = dest.parentFile ?: context.cacheDir
+    if (!parent.exists()) {
+        parent.mkdirs()
+    }
+    return File(parent, "$APK_FILE_NAME.part")
+}
+
+/**
+ * Downloads an APK directly over HTTP(S), explicitly following cross-host redirects
+ * (e.g. github.com -> release-assets.githubusercontent.com) without relying on
+ * Android's system DownloadManager, which can stall at 0% on some devices.
+ */
+suspend fun downloadApkDirectly(
+    context: Context,
+    apkUrl: String,
+    onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+): Result<File> = withContext(Dispatchers.IO) {
+    val appContext = context.applicationContext
+    val targetFile = getApkDestinationFile(appContext)
+    val partFile = getApkPartFile(appContext)
+    var connection: HttpURLConnection? = null
+
+    return@withContext try {
+        if (partFile.exists()) partFile.delete()
+        if (targetFile.exists()) targetFile.delete()
+
+        var currentUrl = apkUrl
+        var redirects = 0
+        val maxRedirects = 8
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                requestMethod = "GET"
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                setRequestProperty("User-Agent", "Rill-Phone/${BuildConfig.VERSION_NAME}")
+                setRequestProperty("Accept", "application/vnd.android.package-archive, application/octet-stream, */*")
+                setRequestProperty("Accept-Encoding", "identity")
+            }
+            connection = conn
+
+            val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                code == HttpURLConnection.HTTP_SEE_OTHER ||
+                code == 307 ||
+                code == 308
+            ) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                connection = null
+                if (location.isNullOrBlank()) {
+                    throw IOException("Redirect (HTTP $code) missing Location header")
+                }
+                if (++redirects > maxRedirects) {
+                    throw IOException("Too many redirects ($redirects)")
+                }
+                currentUrl = URL(URL(currentUrl), location).toString()
+                continue
+            }
+
+            if (code !in 200..299) {
+                throw IOException("Server returned HTTP $code")
+            }
+
+            val totalBytes = conn.contentLengthLong
+            var downloadedBytes = 0L
+            var lastEmitTime = 0L
+            val buffer = ByteArray(32 * 1024)
+
+            conn.inputStream.use { input ->
+                FileOutputStream(partFile).use { output ->
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        downloadedBytes += read
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitTime >= 120L) {
+                            lastEmitTime = now
+                            onProgress(downloadedBytes, totalBytes)
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            if (downloadedBytes <= 100_000L) {
+                throw IOException("Downloaded file is too small ($downloadedBytes bytes)")
+            }
+            if (totalBytes > 0L && downloadedBytes != totalBytes) {
+                throw IOException("Incomplete download ($downloadedBytes / $totalBytes bytes)")
+            }
+
+            if (targetFile.exists()) targetFile.delete()
+            if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
+            }
+
+            onProgress(downloadedBytes, if (totalBytes > 0L) totalBytes else downloadedBytes)
+            break
+        }
+        Result.success(targetFile)
+    } catch (ce: CancellationException) {
+        if (partFile.exists()) partFile.delete()
+        throw ce
+    } catch (e: Exception) {
+        if (partFile.exists()) partFile.delete()
+        Result.failure(e)
+    } finally {
+        try {
+            connection?.disconnect()
+        } catch (_: Exception) {}
+    }
+}
+
+/** Opens a URL in the user's browser as a reliable manual fallback. */
+fun openUrlInBrowser(context: Context, url: String) {
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        Toast.makeText(context, context.getString(R.string.open_downloads_folder_manually), Toast.LENGTH_SHORT).show()
+    }
 }
 
 /**

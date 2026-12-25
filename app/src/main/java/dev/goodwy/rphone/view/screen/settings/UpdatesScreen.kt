@@ -1,9 +1,9 @@
 package dev.goodwy.rphone.view.screen.settings
 
-import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.view.Surface
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
@@ -63,12 +63,14 @@ import dev.goodwy.rphone.GITHUB_API_RELEASES
 import dev.goodwy.rphone.GITHUB_API_RELEASES_LIST
 import dev.goodwy.rphone.controller.util.PreferenceManager
 import dev.goodwy.rphone.controller.util.ReleaseInfo
-import dev.goodwy.rphone.controller.util.enqueueApkDownload
+import dev.goodwy.rphone.controller.util.downloadApkDirectly
 import dev.goodwy.rphone.controller.util.fetchLatestRelease
 import dev.goodwy.rphone.controller.util.fetchReleaseForVersion
 import dev.goodwy.rphone.controller.util.getApkDestinationFile
+import dev.goodwy.rphone.controller.util.getApkPartFile
 import dev.goodwy.rphone.controller.util.installDownloadedApk
 import dev.goodwy.rphone.controller.util.isNewerVersion
+import dev.goodwy.rphone.controller.util.openUrlInBrowser
 import dev.goodwy.rphone.view.components.RillAnimatedSection
 import dev.goodwy.rphone.view.components.RillExpressiveCard
 import dev.goodwy.rphone.view.components.RillSwitchListItem
@@ -82,10 +84,11 @@ import dev.goodwy.rphone.view.components.RillPullToRefreshIndicator
 import dev.goodwy.rphone.view.components.Title
 import dev.goodwy.rphone.view.theme.MyColors.cardColor
 import dev.goodwy.rphone.view.theme.customColors
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
-import kotlin.time.Duration.Companion.milliseconds
+import java.util.Locale
 
 // ─── State machines ────────────────────────────────────────────────────────
 
@@ -99,9 +102,19 @@ private sealed class CheckState {
 private sealed class DownloadState {
     object Idle : DownloadState()
     data class Confirm(val release: ReleaseInfo, val readyToInstall: Boolean) : DownloadState()
-    data class Downloading(val release: ReleaseInfo, val downloadId: Long, val progress: Float) : DownloadState()
+    data class Downloading(
+        val release: ReleaseInfo,
+        val progress: Float,
+        val downloadedBytes: Long = 0L,
+        val totalBytes: Long = -1L
+    ) : DownloadState()
     data class DownloadComplete(val release: ReleaseInfo) : DownloadState()
-    object Failed : DownloadState()
+    data class Failed(val release: ReleaseInfo? = null, val errorMessage: String? = null) : DownloadState()
+}
+
+private fun formatMegabytes(bytes: Long): String {
+    val mb = bytes / (1024.0 * 1024.0)
+    return String.format(Locale.US, "%.1f MB", mb)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -114,10 +127,57 @@ fun UpdatesScreen(navigator: DestinationsNavigator) {
 
     var checkState by remember { mutableStateOf<CheckState>(CheckState.Idle) }
     var downloadState by remember { mutableStateOf<DownloadState>(DownloadState.Idle) }
+    var downloadJob by remember { mutableStateOf<Job?>(null) }
     var installedNotes by remember { mutableStateOf<String?>(null) }
     var installedNotesLoaded by remember { mutableStateOf(false) }
     var pullToRefreshActive by remember { mutableStateOf(false) }
     var showCompareSheet by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            downloadJob?.cancel()
+            downloadJob = null
+        }
+    }
+
+    fun startDirectDownload(release: ReleaseInfo) {
+        val url = release.apkUrl
+        if (url.isNullOrBlank()) {
+            downloadState = DownloadState.Failed(release, "APK download URL not found")
+            return
+        }
+        downloadJob?.cancel()
+        downloadState = DownloadState.Downloading(release, progress = 0f, downloadedBytes = 0L, totalBytes = -1L)
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        downloadJob = scope.launch {
+            val result = downloadApkDirectly(context, url) { downloaded, total ->
+                val p = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                mainExecutor.execute {
+                    val current = downloadState
+                    if (current is DownloadState.Downloading) {
+                        downloadState = current.copy(
+                            progress = p,
+                            downloadedBytes = downloaded,
+                            totalBytes = total
+                        )
+                    }
+                }
+            }
+            result.onSuccess {
+                prefs.setString(PreferenceManager.KEY_DOWNLOADED_UPDATE_VERSION, release.tagName)
+                installDownloadedApk(context)
+                downloadState = DownloadState.DownloadComplete(release)
+            }.onFailure { error ->
+                if (error !is CancellationException) {
+                    downloadState = DownloadState.Failed(
+                        release = release,
+                        errorMessage = error.localizedMessage ?: error.message
+                    )
+                }
+            }
+            downloadJob = null
+        }
+    }
 
     val settingsVersion by prefs.settingsChanged.collectAsState()
     var autoUpdateEnabled by remember(settingsVersion) {
@@ -170,13 +230,7 @@ fun UpdatesScreen(navigator: DestinationsNavigator) {
                         installDownloadedApk(context)
                         downloadState = DownloadState.Idle
                     } else {
-                        val url = ds.release.apkUrl
-                        if (url != null) {
-                            val id = enqueueApkDownload(context, url)
-                            downloadState = if (id != null) DownloadState.Downloading(ds.release, id, 0f) else DownloadState.Failed
-                        } else {
-                            downloadState = DownloadState.Failed
-                        }
+                        startDirectDownload(ds.release)
                     }
                 },
                 onDismiss = { downloadState = DownloadState.Idle }
@@ -184,45 +238,20 @@ fun UpdatesScreen(navigator: DestinationsNavigator) {
         }
         is DownloadState.Downloading -> {
             val onCancelDownload = {
-                val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                downloadJob?.cancel()
+                downloadJob = null
                 try {
-                    dm.remove(ds.downloadId)
+                    val partFile = getApkPartFile(context)
+                    if (partFile.exists()) partFile.delete()
                 } catch (_: Exception) {}
                 downloadState = DownloadState.Idle
             }
 
-            LaunchedEffect(ds.downloadId) {
-                val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                while (true) {
-                    delay(300.milliseconds)
-                    val query = DownloadManager.Query().setFilterById(ds.downloadId)
-                    val cursor = dm.query(query)
-                    if (!cursor.moveToFirst()) { cursor.close(); break }
-                    val status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-                    val downloaded = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
-                    val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
-                    cursor.close()
-                    when (status) {
-                        DownloadManager.STATUS_SUCCESSFUL -> {
-                            prefs.setString(PreferenceManager.KEY_DOWNLOADED_UPDATE_VERSION, ds.release.tagName)
-                            installDownloadedApk(context, ds.downloadId)
-                            downloadState = DownloadState.DownloadComplete(ds.release)
-                            break
-                        }
-                        DownloadManager.STATUS_FAILED -> {
-                            downloadState = DownloadState.Failed
-                            break
-                        }
-                        else -> {
-                            val p = if (total > 0L) (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
-                            downloadState = ds.copy(progress = p)
-                        }
-                    }
-                }
-            }
             DownloadingDialog(
                 latestVersion = ds.release.tagName,
                 progress = ds.progress,
+                downloadedBytes = ds.downloadedBytes,
+                totalBytes = ds.totalBytes,
                 onCancel = onCancelDownload
             )
         }
@@ -257,15 +286,51 @@ fun UpdatesScreen(navigator: DestinationsNavigator) {
                         }
                     }
                 },
-                title = { Text("Download Failed", fontWeight = FontWeight.Bold) },
-                text = { Text("Something went wrong while downloading the update. Please check your internet connection and try again.") },
+                title = { Text(stringResource(R.string.download_failed), fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(R.string.download_failed_subtitle))
+                        if (!ds.errorMessage.isNullOrBlank()) {
+                            Text(
+                                text = ds.errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
                 confirmButton = {
                     Button(
-                        onClick = { downloadState = DownloadState.Idle },
+                        onClick = {
+                            val rel = ds.release
+                            if (rel != null) startDirectDownload(rel)
+                            else downloadState = DownloadState.Idle
+                        },
                         shape = RoundedCornerShape(16.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
                     ) {
-                        Text("OK")
+                        Text(stringResource(R.string.try_again))
+                    }
+                },
+                dismissButton = {
+                    val apkUrl = ds.release?.apkUrl
+                    if (!apkUrl.isNullOrBlank()) {
+                        TextButton(
+                            onClick = {
+                                openUrlInBrowser(context, apkUrl)
+                                downloadState = DownloadState.Idle
+                            },
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Text(stringResource(R.string.open_in_browser))
+                        }
+                    } else {
+                        TextButton(
+                            onClick = { downloadState = DownloadState.Idle },
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Text(stringResource(R.string.cancel))
+                        }
                     }
                 }
             )
@@ -371,7 +436,7 @@ fun UpdatesScreen(navigator: DestinationsNavigator) {
                                         null
                                     )
                                     val readyToInstall =
-                                        apkFile.exists() && apkFile.length() > 0L && downloadedVersion == latest.tagName
+                                        apkFile.exists() && apkFile.length() > 100_000L && downloadedVersion == latest.tagName
                                     downloadState =
                                         DownloadState.Confirm(latest, readyToInstall)
                                 }
@@ -1420,6 +1485,8 @@ private fun DownloadCompleteDialog(
 private fun DownloadingDialog(
     latestVersion: String,
     progress: Float,
+    downloadedBytes: Long = 0L,
+    totalBytes: Long = -1L,
     onCancel: () -> Unit
 ) {
     val animatedProgress by animateFloatAsState(
@@ -1427,6 +1494,7 @@ private fun DownloadingDialog(
         animationSpec = tween(250),
         label = "dlProgress"
     )
+    val isIndeterminate = totalBytes <= 0L
 
     AlertDialog(
         onDismissRequest = {},
@@ -1457,27 +1525,48 @@ private fun DownloadingDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                LinearProgressIndicator(
-                    progress = { animatedProgress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(50)),
-                    strokeCap = StrokeCap.Round,
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
-                )
+                if (isIndeterminate) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(50)),
+                        strokeCap = StrokeCap.Round,
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        progress = { animatedProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(50)),
+                        strokeCap = StrokeCap.Round,
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
+                    val leftLabel = when {
+                        totalBytes > 0L -> "${(animatedProgress * 100).toInt()}%"
+                        downloadedBytes > 0L -> formatMegabytes(downloadedBytes)
+                        else -> stringResource(R.string.connecting)
+                    }
+                    val rightLabel = when {
+                        totalBytes > 0L -> "${formatMegabytes(downloadedBytes)} / ${formatMegabytes(totalBytes)}"
+                        else -> stringResource(R.string.please_wait)
+                    }
                     Text(
-                        "${(animatedProgress * 100).toInt()}%",
+                        leftLabel,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        stringResource(R.string.please_wait),
+                        rightLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

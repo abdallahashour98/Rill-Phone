@@ -126,6 +126,10 @@
     <string name="install">Install</string>
     <string name="not_now">Not now</string>
     <string name="downloading_update">Downloading update</string>
+    <string name="connecting">Connecting…</string>
+    <string name="download_failed">Download Failed</string>
+    <string name="download_failed_subtitle">Something went wrong while downloading the update. Please check your internet connection and try again.</string>
+    <string name="open_in_browser">Open in Browser</string>
     <string name="please_wait">Please wait…</string>
     <string name="check_failed">Check failed</string>
     <string name="check_failed_subtitle">Could not check for updates. Please try again later.</string>
